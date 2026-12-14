@@ -1,0 +1,246 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+from app.config import DB_PATH, STARTER_COMPANIES_PATH
+from app.schemas import AllSettings, LlmConfig, ScheduleConfig, SearchProfile
+from app.seed_data import default_llm_config, default_schedule_config, default_search_profile
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def local_today_iso() -> str:
+    return date.today().isoformat()
+
+
+def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
+    path = db_path or DB_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA busy_timeout=15000;")
+    return conn
+
+
+@contextmanager
+def db_session(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
+    conn = get_connection(db_path)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bucket TEXT NOT NULL DEFAULT 'tracked',
+    dedupe_key TEXT UNIQUE,
+    priority TEXT NOT NULL DEFAULT 'B',
+    fit INTEGER,
+    company TEXT NOT NULL,
+    role TEXT NOT NULL,
+    location TEXT NOT NULL DEFAULT '',
+    region TEXT NOT NULL DEFAULT '',
+    track TEXT NOT NULL DEFAULT '',
+    level TEXT NOT NULL DEFAULT '',
+    why_fits TEXT NOT NULL DEFAULT '',
+    watch_outs TEXT NOT NULL DEFAULT '',
+    pay TEXT NOT NULL DEFAULT '',
+    posted_date TEXT,
+    closes_date TEXT,
+    found_date TEXT,
+    source TEXT NOT NULL DEFAULT 'Manual',
+    link TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'Not started',
+    notes TEXT NOT NULL DEFAULT '',
+    years_required INTEGER,
+    description TEXT NOT NULL DEFAULT '',
+    applied_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_bucket ON jobs(bucket);
+CREATE INDEX IF NOT EXISTS idx_jobs_region ON jobs(region);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+CREATE INDEX IF NOT EXISTS idx_jobs_closes ON jobs(closes_date);
+
+CREATE TABLE IF NOT EXISTS watchlist_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    priority TEXT NOT NULL DEFAULT 'B',
+    company TEXT NOT NULL,
+    program TEXT NOT NULL,
+    location TEXT NOT NULL DEFAULT '',
+    track TEXT NOT NULL DEFAULT '',
+    expected_open TEXT NOT NULL DEFAULT '',
+    why_watch TEXT NOT NULL DEFAULT '',
+    eligibility_notes TEXT NOT NULL DEFAULT '',
+    link TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'Watching',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS phd_listings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bucket TEXT NOT NULL DEFAULT 'tracked',
+    dedupe_key TEXT UNIQUE,
+    priority TEXT NOT NULL DEFAULT 'B',
+    fit INTEGER,
+    university TEXT NOT NULL,
+    project TEXT NOT NULL,
+    program TEXT NOT NULL DEFAULT '',
+    city TEXT NOT NULL DEFAULT '',
+    theme TEXT NOT NULL DEFAULT '',
+    why_fits TEXT NOT NULL DEFAULT '',
+    watch_outs TEXT NOT NULL DEFAULT '',
+    stipend TEXT NOT NULL DEFAULT 'Not stated',
+    start_by TEXT NOT NULL DEFAULT 'Not stated',
+    closes_text TEXT NOT NULL DEFAULT 'Not stated',
+    closes_date TEXT,
+    how_to_apply TEXT NOT NULL DEFAULT '',
+    link TEXT NOT NULL DEFAULT '',
+    link_label TEXT NOT NULL DEFAULT 'Open page',
+    source TEXT NOT NULL DEFAULT 'Manual',
+    matched_reason TEXT NOT NULL DEFAULT '',
+    posted_date TEXT,
+    status TEXT NOT NULL DEFAULT 'Not started',
+    notes TEXT NOT NULL DEFAULT '',
+    raw_text TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_phd_bucket ON phd_listings(bucket);
+CREATE INDEX IF NOT EXISTS idx_phd_closes ON phd_listings(closes_date);
+
+CREATE TABLE IF NOT EXISTS companies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    ats TEXT NOT NULL,
+    token TEXT NOT NULL,
+    sector TEXT NOT NULL DEFAULT 'Product / tech',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_scanned_at TEXT,
+    last_job_count INTEGER,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(ats, token)
+);
+
+CREATE TABLE IF NOT EXISTS seen_keys (
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    first_seen_date TEXT NOT NULL,
+    PRIMARY KEY (kind, key)
+);
+
+CREATE TABLE IF NOT EXISTS scan_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL DEFAULT 'running',
+    trigger TEXT NOT NULL DEFAULT 'manual',
+    include_jobs INTEGER NOT NULL DEFAULT 1,
+    include_phd INTEGER NOT NULL DEFAULT 1,
+    total_scanned INTEGER NOT NULL DEFAULT 0,
+    new_seen INTEGER NOT NULL DEFAULT 0,
+    flagged_jobs INTEGER NOT NULL DEFAULT 0,
+    flagged_phd INTEGER NOT NULL DEFAULT 0,
+    error_count INTEGER NOT NULL DEFAULT 0,
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    log_text TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+def init_db(db_path: Path | None = None, seed_companies: bool = True) -> None:
+    now = utc_now_iso()
+    with db_session(db_path) as conn:
+        conn.executescript(SCHEMA_SQL)
+
+        # Ensure default settings exist
+        defaults = {
+            "search_profile": default_search_profile().model_dump(),
+            "llm_config": default_llm_config().model_dump(),
+            "schedule_config": default_schedule_config().model_dump(),
+        }
+        for key, val in defaults.items():
+            row = conn.execute("SELECT 1 FROM settings WHERE key = ?", (key,)).fetchone()
+            if not row:
+                conn.execute(
+                    "INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+                    (key, json.dumps(val), now),
+                )
+
+        # Seed starter company list only on first-time empty DB
+        if seed_companies and STARTER_COMPANIES_PATH.exists():
+            count = conn.execute("SELECT COUNT(*) AS c FROM companies").fetchone()["c"]
+            seeded_flag = conn.execute("SELECT 1 FROM settings WHERE key = '_companies_seeded'").fetchone()
+            if count == 0 and not seeded_flag:
+                companies = json.loads(STARTER_COMPANIES_PATH.read_text(encoding="utf-8"))
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO companies (name, ats, token, sector, enabled, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    [
+                        (c["name"], c["ats"], c["token"], c.get("sector", "Product / tech"), now, now)
+                        for c in companies
+                    ],
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('_companies_seeded', 'true', ?)",
+                    (now,),
+                )
+
+        from app.services.lifecycle import sync_job_lifecycle
+
+        sync_job_lifecycle(conn)
+
+
+def load_setting(conn: sqlite3.Connection, key: str) -> dict:
+    row = conn.execute("SELECT value_json FROM settings WHERE key = ?", (key,)).fetchone()
+    if not row:
+        return {}
+    return json.loads(row["value_json"])
+
+
+def save_setting(conn: sqlite3.Connection, key: str, value: dict) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+        (key, json.dumps(value), utc_now_iso()),
+    )
+
+
+def get_all_settings(conn: sqlite3.Connection) -> AllSettings:
+    sp_raw = load_setting(conn, "search_profile")
+    llm_raw = load_setting(conn, "llm_config")
+    sch_raw = load_setting(conn, "schedule_config")
+
+    sp = SearchProfile.model_validate(sp_raw) if sp_raw else default_search_profile()
+    llm = LlmConfig.model_validate(llm_raw) if llm_raw else default_llm_config()
+    sch = ScheduleConfig.model_validate(sch_raw) if sch_raw else default_schedule_config()
+    return AllSettings(search_profile=sp, llm_config=llm, schedule_config=sch)

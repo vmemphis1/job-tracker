@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+from typing import Any, Literal
+from pydantic import BaseModel, Field
+
+
+# ------------------------------------------------------------------ Common types
+PriorityType = Literal["A", "B", "C"]
+JobBucket = Literal["tracked", "new_find", "archived"]
+AtsType = Literal["greenhouse", "lever", "ashby", "smartrecruiters"]
+
+
+# ------------------------------------------------------------------ Jobs
+class JobBase(BaseModel):
+    bucket: JobBucket = "tracked"
+    dedupe_key: str | None = None
+    priority: PriorityType = "B"
+    fit: int | None = Field(default=None, ge=1, le=5)
+    company: str = Field(min_length=1)
+    role: str = Field(min_length=1)
+    location: str = ""
+    region: str = ""
+    track: str = ""
+    level: str = ""
+    why_fits: str = ""
+    watch_outs: str = ""
+    pay: str = ""
+    posted_date: str | None = None
+    closes_date: str | None = None
+    found_date: str | None = None
+    source: str = "Manual"
+    link: str = ""
+    status: str = "Not started"
+    notes: str = ""
+    years_required: int | None = None
+    description: str = ""
+
+
+class JobCreate(JobBase):
+    pass
+
+
+class JobUpdate(BaseModel):
+    bucket: JobBucket | None = None
+    priority: PriorityType | None = None
+    fit: int | None = Field(default=None, ge=1, le=5)
+    company: str | None = None
+    role: str | None = None
+    location: str | None = None
+    region: str | None = None
+    track: str | None = None
+    level: str | None = None
+    why_fits: str | None = None
+    watch_outs: str | None = None
+    pay: str | None = None
+    posted_date: str | None = None
+    closes_date: str | None = None
+    found_date: str | None = None
+    source: str | None = None
+    link: str | None = None
+    status: str | None = None
+    notes: str | None = None
+    years_required: int | None = None
+    description: str | None = None
+
+
+class JobOut(JobBase):
+    id: int
+    applied_at: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class JobPromoteRequest(BaseModel):
+    region: str | None = None
+    track: str | None = None
+    status: str | None = None
+    priority: PriorityType | None = None
+    fit: int | None = Field(default=None, ge=1, le=5)
+
+
+class BulkJobAction(BaseModel):
+    ids: list[int] = Field(min_length=1)
+    action: Literal["set_status", "promote", "archive", "delete", "set_priority"]
+    status: str | None = None
+    region: str | None = None
+    priority: PriorityType | None = None
+
+
+class ManualJsonJobItem(BaseModel):
+    company: str
+    role: str
+    link: str = ""
+    location: str = ""
+    region: str = ""
+    track: str = ""
+    level: str = ""
+    pay: str = ""
+    posted: str | None = None
+    closes: str | None = None
+    source: str = "Manual JSON"
+    priority: PriorityType = "B"
+    fit: int | None = Field(default=None, ge=1, le=5)
+    why: str = ""
+    watch: str = ""
+    status: str = "Not started"
+    notes: str = ""
+    bucket: JobBucket = "new_find"
+
+
+# ------------------------------------------------------------------ Watchlist
+class WatchlistBase(BaseModel):
+    priority: PriorityType = "B"
+    company: str = Field(min_length=1)
+    program: str = Field(min_length=1)
+    location: str = ""
+    track: str = ""
+    expected_open: str = ""
+    why_watch: str = ""
+    eligibility_notes: str = ""
+    link: str = ""
+    status: str = "Watching"
+    notes: str = ""
+
+
+class WatchlistCreate(WatchlistBase):
+    pass
+
+
+class WatchlistUpdate(BaseModel):
+    priority: PriorityType | None = None
+    company: str | None = None
+    program: str | None = None
+    location: str | None = None
+    track: str | None = None
+    expected_open: str | None = None
+    why_watch: str | None = None
+    eligibility_notes: str | None = None
+    link: str | None = None
+    status: str | None = None
+    notes: str | None = None
+
+
+class WatchlistOut(WatchlistBase):
+    id: int
+    created_at: str
+    updated_at: str
+
+
+class WatchlistPromoteRequest(BaseModel):
+    region: str = ""
+    level: str = "Graduate"
+    status: str = "Not started"
+
+
+# ------------------------------------------------------------------ Companies
+class CompanyBase(BaseModel):
+    name: str = Field(min_length=1)
+    ats: AtsType
+    token: str = Field(min_length=1)
+    sector: str = "Product / tech"
+    enabled: bool = True
+
+
+class CompanyCreate(CompanyBase):
+    pass
+
+
+class CompanyUpdate(BaseModel):
+    name: str | None = None
+    ats: AtsType | None = None
+    token: str | None = None
+    sector: str | None = None
+    enabled: bool | None = None
+
+
+class CompanyOut(CompanyBase):
+    id: int
+    last_scanned_at: str | None = None
+    last_job_count: int | None = None
+    last_error: str | None = None
+    created_at: str
+    updated_at: str
+
+
+# ------------------------------------------------------------------ Settings & Profile
+class RegionRule(BaseModel):
+    id: str
+    name: str
+    short_label: str
+    patterns: list[str] = Field(default_factory=list)
+    max_years_early: int = 2
+    max_years_open: int = 1
+    priority_boost: int = 0
+    watch_note: str = ""
+    remote_global: bool = False
+
+
+class SearchProfile(BaseModel):
+    candidate_name: str = ""
+    candidate_summary: str = ""
+    candidate_skills: list[str] = Field(default_factory=list)
+    target_roles: list[str] = Field(default_factory=list)
+    regions: list[RegionRule] = Field(default_factory=list)
+    role_include_keywords: list[str] = Field(default_factory=list)
+    role_exclude_keywords: list[str] = Field(default_factory=list)
+    exclude_senior_titles: bool = True
+    senior_keywords: list[str] = Field(default_factory=list)
+    early_strong_keywords: list[str] = Field(default_factory=list)
+    early_weak_keywords: list[str] = Field(default_factory=list)
+    exclude_internships: bool = True
+    exclude_phd_required: bool = True
+    exclude_later_grad_programs: bool = True
+    top_sectors: list[str] = Field(default_factory=list)
+    excluded_employers: list[str] = Field(default_factory=list)
+
+
+class LlmConfig(BaseModel):
+    enabled: bool = False
+    provider: Literal["openai", "anthropic", "gemini", "openai_compatible"] = "openai"
+    base_url: str = ""
+    model: str = "gpt-4o-mini"
+    api_key: str = ""
+    auto_assess_new_finds: bool = False
+
+
+class ScheduleConfig(BaseModel):
+    enabled: bool = False
+    days_of_week: list[int] = Field(default_factory=lambda: [0, 3])  # 0=Mon .. 6=Sun
+    hour: int = Field(default=8, ge=0, le=23)
+    minute: int = Field(default=0, ge=0, le=59)
+    include_jobs: bool = True
+    include_phd: bool = False
+    auto_assess_ai: bool = False
+
+
+class AllSettings(BaseModel):
+    search_profile: SearchProfile
+    llm_config: LlmConfig
+    schedule_config: ScheduleConfig
+
+
+# ------------------------------------------------------------------ Scans
+class ScanTriggerRequest(BaseModel):
+    include_jobs: bool = True
+    include_phd: bool = False
+    dry_run: bool = False
+    auto_assess_ai: bool = False
+    mark_seen_only: bool = False
+
+
+class ScanRunOut(BaseModel):
+    id: int
+    started_at: str
+    finished_at: str | None = None
+    status: str
+    trigger: str
+    include_jobs: bool
+    include_phd: bool
+    total_scanned: int
+    new_seen: int
+    flagged_jobs: int
+    flagged_phd: int
+    error_count: int
+    summary: dict[str, Any] = Field(default_factory=dict)
+    log_text: str = ""
+
+
+class AiAssessmentResult(BaseModel):
+    priority: PriorityType
+    fit: int = Field(ge=1, le=5)
+    why_fits: str
+    watch_outs: str
+    track_or_theme: str = ""
