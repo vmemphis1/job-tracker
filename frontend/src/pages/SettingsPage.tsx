@@ -99,7 +99,8 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
     setError(null);
     setMessage(null);
     try {
-      await api.updateLlm(settings.llm_config);
+      const saved = await api.updateLlm(settings.llm_config);
+      setLlm({ ...saved, api_key: "", clear_api_key: false });
       setMessage("AI configuration saved.");
       onSettingsUpdated();
     } catch (err) {
@@ -512,13 +513,34 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
               <label className="block text-xs font-medium text-slate-700 mb-1">
                 API Key <span className="text-slate-400 font-normal">(or set OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY in env)</span>
               </label>
-              <input
-                type="password"
-                value={llm.api_key}
-                onChange={(e) => setLlm({ api_key: e.target.value })}
-                placeholder="sk-..."
-                className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs"
-              />
+              <div className="flex items-center gap-2">
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={llm.api_key}
+                  onChange={(e) => setLlm({ api_key: e.target.value, clear_api_key: false })}
+                  placeholder={
+                    llm.clear_api_key
+                      ? "Key will be removed when you save"
+                      : llm.has_api_key
+                        ? "Key saved. Leave blank to keep it, or type a new one"
+                        : "sk-..."
+                  }
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs"
+                />
+                {llm.has_api_key && !llm.clear_api_key && (
+                  <button
+                    type="button"
+                    onClick={() => setLlm({ api_key: "", clear_api_key: true })}
+                    className="shrink-0 rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                  >
+                    Remove key
+                  </button>
+                )}
+              </div>
+              <p className="mt-1 text-[11px] text-slate-400">
+                Saved keys are kept in your system keychain and are never sent back to the browser.
+              </p>
             </div>
             <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-slate-700 mb-1">

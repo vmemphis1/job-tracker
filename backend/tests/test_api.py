@@ -19,7 +19,8 @@ def _make_client(tmp_path: Path, monkeypatch) -> TestClient:
     db.init_db(db_file, seed_companies=True)
     from app.main import app
 
-    return TestClient(app)
+    # Requests must be addressed to this machine, so use a local base URL rather than "testserver".
+    return TestClient(app, base_url="http://127.0.0.1")
 
 
 def test_jobs_watchlist_and_settings_crud(tmp_path: Path, monkeypatch) -> None:

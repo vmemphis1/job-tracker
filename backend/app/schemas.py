@@ -220,8 +220,13 @@ class LlmConfig(BaseModel):
     provider: Literal["openai", "anthropic", "gemini", "openai_compatible"] = "openai"
     base_url: str = ""
     model: str = "gpt-4o-mini"
+    # Write-only: the API never returns a saved key. Leave blank on save to keep the saved key.
     api_key: str = ""
     auto_assess_new_finds: bool = False
+    # Response only: whether a key is saved.
+    has_api_key: bool = False
+    # Request only: remove the saved key.
+    clear_api_key: bool = False
 
 
 class ScheduleConfig(BaseModel):

@@ -84,13 +84,14 @@ def _call_llm(config: LlmConfig, system_prompt: str, user_prompt: str) -> str:
         if config.provider == "gemini":
             model = config.model or "gemini-2.5-flash"
             base = (config.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
-            url = f"{base}/models/{model}:generateContent?key={api_key}"
+            url = f"{base}/models/{model}:generateContent"
             payload = {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
                 "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
             }
-            resp = client.post(url, json=payload)
+            # The key goes in a header, not the URL, so it never appears in error messages or logs.
+            resp = client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
             resp.raise_for_status()
             data = resp.json()
             candidates = data.get("candidates") or []

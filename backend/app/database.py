@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
+from app import secret_store
 from app.config import DB_PATH, STARTER_COMPANIES_PATH
 from app.schemas import AllSettings, LlmConfig, ScheduleConfig, SearchProfile
 from app.seed_data import default_llm_config, default_schedule_config, default_search_profile
@@ -24,6 +26,7 @@ def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     path = db_path or DB_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
+    _restrict_to_owner(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
@@ -184,7 +187,7 @@ def init_db(db_path: Path | None = None, seed_companies: bool = True) -> None:
         # Ensure default settings exist
         defaults = {
             "search_profile": default_search_profile().model_dump(),
-            "llm_config": default_llm_config().model_dump(),
+            "llm_config": default_llm_config().model_dump(exclude=LLM_RESPONSE_ONLY_FIELDS),
             "schedule_config": default_schedule_config().model_dump(),
         }
         for key, val in defaults.items():
@@ -235,12 +238,52 @@ def save_setting(conn: sqlite3.Connection, key: str, value: dict) -> None:
     )
 
 
+LLM_RESPONSE_ONLY_FIELDS = {"has_api_key", "clear_api_key"}
+
+
+def _restrict_to_owner(path: Path) -> None:
+    """The database can hold personal notes and, without a keychain, an API key, so only the owner may read it."""
+    for candidate in (path, path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")):
+        try:
+            if candidate.exists():
+                os.chmod(candidate, 0o600)
+        except OSError:
+            pass
+
+
+def load_llm_config(conn: sqlite3.Connection) -> LlmConfig:
+    """The AI settings including the key, for server-side use only. Never return this from the API."""
+    raw = load_setting(conn, "llm_config")
+    config = LlmConfig.model_validate(raw) if raw else default_llm_config()
+    stored_key = secret_store.get_key()
+    if stored_key is None:
+        return config  # No keychain: the key lives in the database.
+    if config.api_key:
+        # A key saved before keys moved to the keychain: move it now.
+        if secret_store.set_key(config.api_key):
+            save_llm_config(conn, config)
+        return config
+    return config.model_copy(update={"api_key": stored_key})
+
+
+def save_llm_config(conn: sqlite3.Connection, config: LlmConfig) -> None:
+    """Saves the AI settings, putting the key in the keychain when one is available."""
+    key = config.api_key.strip()
+    stored = config.model_dump(exclude=LLM_RESPONSE_ONLY_FIELDS)
+    stored["api_key"] = "" if secret_store.set_key(key) else key
+    save_setting(conn, "llm_config", stored)
+
+
+def public_llm_config(config: LlmConfig) -> LlmConfig:
+    """The AI settings as the browser may see them: whether a key is set, but never the key."""
+    return config.model_copy(update={"api_key": "", "has_api_key": bool(config.api_key), "clear_api_key": False})
+
+
 def get_all_settings(conn: sqlite3.Connection) -> AllSettings:
     sp_raw = load_setting(conn, "search_profile")
-    llm_raw = load_setting(conn, "llm_config")
     sch_raw = load_setting(conn, "schedule_config")
 
     sp = SearchProfile.model_validate(sp_raw) if sp_raw else default_search_profile()
-    llm = LlmConfig.model_validate(llm_raw) if llm_raw else default_llm_config()
+    llm = load_llm_config(conn)
     sch = ScheduleConfig.model_validate(sch_raw) if sch_raw else default_schedule_config()
     return AllSettings(search_profile=sp, llm_config=llm, schedule_config=sch)

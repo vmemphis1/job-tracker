@@ -140,8 +140,13 @@ export interface LlmConfig {
   provider: "openai" | "anthropic" | "gemini" | "openai_compatible";
   base_url: string;
   model: string;
+  /** Write-only: the server never sends a saved key back. Leave blank to keep the saved key. */
   api_key: string;
   auto_assess_new_finds: boolean;
+  /** Set by the server: whether a key is saved. */
+  has_api_key: boolean;
+  /** Ask the server to remove the saved key. */
+  clear_api_key?: boolean;
 }
 
 export interface ScheduleConfig {

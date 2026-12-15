@@ -113,7 +113,20 @@ Frontend runs at **http://localhost:5173** and proxies `/api` requests to FastAP
 | `ANTHROPIC_API_KEY` | *(unset)* | Optional fallback API key when using Anthropic AI assessment |
 | `GEMINI_API_KEY` | *(unset)* | Optional fallback API key when using Google Gemini AI assessment |
 
-*(API keys can also be configured directly in **Settings → AI (Optional)** and are stored only in your local SQLite database.)*
+*(API keys can also be entered in **Settings → AI (Optional)**. They are kept in your operating system's keychain — macOS Keychain, Windows Credential Locker or the Linux Secret Service — and are never sent back to the browser. Without a keychain they fall back to the local SQLite file, which is readable only by your user.)*
+
+---
+
+## Security
+
+Job Tracker runs on your machine, but other websites open in your browser can still try to reach it. The server:
+
+- listens only on `127.0.0.1` and answers only requests addressed to `127.0.0.1` or `localhost`, which defeats DNS rebinding;
+- refuses any request that changes data (`POST`, `PUT`, `PATCH`, `DELETE`) from another website's origin, so a page cannot import a workbook, delete jobs or start a scan;
+- serves only files inside `frontend/dist`;
+- treats AI keys as write-only, stores them in the system keychain, and sends the Gemini key in a header rather than the URL;
+- lets the scanner contact only the Greenhouse, Lever, Ashby and SmartRecruiters APIs over HTTPS, including after redirects, and escapes board tokens in URLs;
+- accepts Excel uploads of up to 20 MB and keeps the database file readable only by your user.
 
 ---
 
