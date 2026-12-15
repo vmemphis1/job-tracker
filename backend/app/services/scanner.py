@@ -99,11 +99,42 @@ def key_for_link(link: str) -> str:
     return "url:" + u.netloc.lower() + u.path.rstrip("/")
 
 
+# The only hosts the scanner may contact, including after a redirect.
+ALLOWED_ATS_HOSTS = {
+    "boards-api.greenhouse.io",
+    "boards-api.eu.greenhouse.io",
+    "api.lever.co",
+    "api.eu.lever.co",
+    "api.ashbyhq.com",
+    "api.smartrecruiters.com",
+}
+
+
+class DisallowedHostError(Exception):
+    """Raised before any request that would leave the job board APIs or drop HTTPS."""
+
+
+def _check_destination(request: httpx.Request) -> None:
+    if request.url.scheme != "https" or request.url.host not in ALLOWED_ATS_HOSTS:
+        raise DisallowedHostError(f"Refusing to contact {request.url.scheme}://{request.url.host}")
+
+
+def seg(value: Any) -> str:
+    """Escapes a board token or job ID so it stays one path segment and cannot add a path or query."""
+    return urllib.parse.quote(str(value), safe="")
+
+
 def fetch_json(url: str, timeout: float = 35.0) -> Any:
     last_err: Exception | None = None
     for attempt in range(3):
         try:
-            with httpx.Client(headers=UA_HEADERS, timeout=timeout, follow_redirects=True) as client:
+            with httpx.Client(
+                headers=UA_HEADERS,
+                timeout=timeout,
+                follow_redirects=True,
+                max_redirects=3,
+                event_hooks={"request": [_check_destination]},
+            ) as client:
                 resp = client.get(url)
                 resp.raise_for_status()
                 return resp.json()
@@ -111,6 +142,8 @@ def fetch_json(url: str, timeout: float = 35.0) -> Any:
             if exc.response.status_code < 500:
                 raise
             last_err = exc
+        except DisallowedHostError:
+            raise
         except Exception as exc:  # noqa: BLE001
             last_err = exc
         time.sleep(1.2 * (attempt + 1))
@@ -120,7 +153,7 @@ def fetch_json(url: str, timeout: float = 35.0) -> Any:
 
 # ------------------------------------------------------------------ ATS Fetchers
 def fetch_greenhouse(company: dict[str, Any]) -> list[dict[str, Any]]:
-    data = fetch_json(f"https://boards-api.greenhouse.io/v1/boards/{company['token']}/jobs")
+    data = fetch_json(f"https://boards-api.greenhouse.io/v1/boards/{seg(company['token'])}/jobs")
     out = []
     for j in data.get("jobs", []):
         out.append({
@@ -137,7 +170,7 @@ def fetch_greenhouse(company: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def fetch_lever(company: dict[str, Any]) -> list[dict[str, Any]]:
-    data = fetch_json(f"https://api.lever.co/v0/postings/{company['token']}?mode=json")
+    data = fetch_json(f"https://api.lever.co/v0/postings/{seg(company['token'])}?mode=json")
     out = []
     for j in data:
         cat = j.get("categories") or {}
@@ -162,7 +195,7 @@ def fetch_lever(company: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def fetch_ashby(company: dict[str, Any]) -> list[dict[str, Any]]:
-    data = fetch_json(f"https://api.ashbyhq.com/posting-api/job-board/{company['token']}?includeCompensation=true")
+    data = fetch_json(f"https://api.ashbyhq.com/posting-api/job-board/{seg(company['token'])}?includeCompensation=true")
     out = []
     for j in data.get("jobs", []):
         if j.get("isListed") is False:
@@ -192,7 +225,7 @@ def fetch_smartrecruiters(company: dict[str, Any]) -> list[dict[str, Any]]:
     offset = 0
     while True:
         data = fetch_json(
-            f"https://api.smartrecruiters.com/v1/companies/{company['token']}/postings?limit=100&offset={offset}"
+            f"https://api.smartrecruiters.com/v1/companies/{seg(company['token'])}/postings?limit=100&offset={offset}"
         )
         for j in data.get("content", []):
             loc = j.get("location") or {}
@@ -201,7 +234,7 @@ def fetch_smartrecruiters(company: dict[str, Any]) -> list[dict[str, Any]]:
                 "id": str(j["id"]),
                 "title": (j.get("name") or "").strip(),
                 "location": loc_str,
-                "url": f"https://jobs.smartrecruiters.com/{company['token']}/{j['id']}",
+                "url": f"https://jobs.smartrecruiters.com/{seg(company['token'])}/{j['id']}",
                 "posted": iso_date(j.get("releasedDate")),
                 "team": (j.get("department") or {}).get("label", "") or "",
                 "comp": "",
@@ -235,17 +268,17 @@ def fetch_description(company: dict[str, Any], job_id: str) -> str:
         if ats == "greenhouse":
             for host in ("boards-api.greenhouse.io", "boards-api.eu.greenhouse.io"):
                 try:
-                    data = fetch_json(f"https://{host}/v1/boards/{token}/jobs/{job_id}")
+                    data = fetch_json(f"https://{host}/v1/boards/{seg(token)}/jobs/{seg(job_id)}")
                     return strip_html(data.get("content", ""))
                 except Exception:  # noqa: BLE001
                     continue
             return ""
         if ats == "smartrecruiters":
-            data = fetch_json(f"https://api.smartrecruiters.com/v1/companies/{token}/postings/{job_id}")
+            data = fetch_json(f"https://api.smartrecruiters.com/v1/companies/{seg(token)}/postings/{seg(job_id)}")
             secs = (data.get("jobAd") or {}).get("sections") or {}
             return " ".join(strip_html((v or {}).get("text", "")) for v in secs.values()).strip()
         if ats == "lever":
-            data = fetch_json(f"https://api.lever.co/v0/postings/{token}/{job_id}")
+            data = fetch_json(f"https://api.lever.co/v0/postings/{seg(token)}/{seg(job_id)}")
             return (
                 (data.get("descriptionPlain") or "")
                 + " "
@@ -254,7 +287,7 @@ def fetch_description(company: dict[str, Any], job_id: str) -> str:
                 + (data.get("additionalPlain") or "")
             ).strip()
         if ats == "ashby":
-            data = fetch_json(f"https://api.ashbyhq.com/posting-api/job-board/{token}")
+            data = fetch_json(f"https://api.ashbyhq.com/posting-api/job-board/{seg(token)}")
             for j in data.get("jobs", []):
                 if str(j.get("id")) == str(job_id):
                     return j.get("descriptionPlain") or ""

@@ -4,9 +4,10 @@ import asyncio
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import FRONTEND_DIST_DIR
@@ -35,18 +36,38 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# The front ends allowed to call the API: the built app served by this server, and the Vite dev server.
+LOCAL_ORIGINS = {
+    f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (8000, 5173, 3000)
+}
+UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+@app.middleware("http")
+async def reject_cross_site_writes(request: Request, call_next):
+    """Blocks other websites from changing data through this local server.
+
+    CORS stops other sites reading responses, but browsers still send simple cross-site requests such as
+    form posts, which could import a workbook, delete jobs or start a scan. Browsers always send an Origin
+    header with those, so any write from an origin that is not this app is refused.
+    """
+    origin = request.headers.get("origin")
+    if request.method in UNSAFE_METHODS and origin is not None and origin not in LOCAL_ORIGINS:
+        return JSONResponse({"detail": "Cross-site requests are not allowed."}, status_code=403)
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    ],
+    allow_origins=sorted(LOCAL_ORIGINS),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Only answer requests addressed to this machine. This defeats DNS rebinding, where a website points its
+# own domain name at 127.0.0.1 so that the browser lets its scripts read this server's responses.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 
 app.include_router(dashboard.router)
 app.include_router(jobs.router)
@@ -62,15 +83,19 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-# Serve built frontend automatically when available (single-server local mode)
-if FRONTEND_DIST_DIR.exists() and (FRONTEND_DIST_DIR / "index.html").exists():
-    assets_dir = FRONTEND_DIST_DIR / "assets"
-    if assets_dir.exists():
-        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+# Serve the built front end when it exists (single-server local mode).
+if FRONTEND_DIST_DIR.exists() and (FRONTEND_DIST_DIR / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST_DIR / "assets")), name="assets")
 
-    @app.get("/{full_path:path}")
-    def serve_spa(full_path: str) -> FileResponse:
-        candidate = FRONTEND_DIST_DIR / full_path
-        if full_path and candidate.is_file():
-            return FileResponse(str(candidate))
-        return FileResponse(str(FRONTEND_DIST_DIR / "index.html"))
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def serve_spa(full_path: str) -> FileResponse:
+    dist_root = FRONTEND_DIST_DIR.resolve()
+    index = dist_root / "index.html"
+    if full_path.startswith("api/") or not index.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    # Resolve the path and refuse anything outside dist, such as an encoded "../".
+    candidate = (dist_root / full_path).resolve()
+    if full_path and candidate.is_relative_to(dist_root) and candidate.is_file():
+        return FileResponse(str(candidate))
+    return FileResponse(str(index))
