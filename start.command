@@ -18,11 +18,9 @@ if curl -fsS "$URL/api/health" >/dev/null 2>&1; then
   exit 0
 fi
 
-# Ensure backend venv exists
-if [[ ! -x "$ROOT_DIR/backend/.venv/bin/uvicorn" ]]; then
-  echo "Setting up backend Python environment..."
-  (cd "$ROOT_DIR/backend" && uv sync)
-fi
+# Keep the backend environment in sync with the checkout.
+echo "Checking backend Python dependencies..."
+(cd "$ROOT_DIR/backend" && uv sync --locked --inexact)
 
 # Ensure frontend production bundle exists
 if [[ ! -f "$ROOT_DIR/frontend/dist/index.html" ]]; then
