@@ -74,7 +74,6 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
         ...rules,
         role_include_keywords: clean(rules.role_include_keywords),
         role_exclude_keywords: clean(rules.role_exclude_keywords),
-        excluded_employers: clean(rules.excluded_employers),
         regions: rules.regions.map(r => ({ ...r, patterns: clean(r.patterns) })),
       });
       setMessage("Matching rules saved.");
@@ -104,16 +103,18 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
   };
 
   const resetListings = async () => {
-    if (!window.confirm("Move all open Job Listings back to New Finds?")) return;
+    if (!window.confirm("Clear Job Listings, New Finds, and the seen postings cache? Future scans can rediscover roles that match your filters.")) return;
     setSaving(true);
     setMessage(null);
     setError(null);
     try {
-      const { moved } = await api.resetListings();
-      setMessage(moved ? `Moved ${moved} ${moved === 1 ? "role" : "roles"} to New Finds.` : "Job Listings is already empty.");
+      const { cleared } = await api.resetListings();
+      setMessage(cleared
+        ? `Cleared ${cleared} ${cleared === 1 ? "role" : "roles"} from Job Listings and New Finds. Seen postings cache reset.`
+        : "Seen postings cache reset.");
       onSettingsUpdated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reset Job Listings.");
+      setError(err instanceof Error ? err.message : "Failed to reset Job Listings and New Finds.");
     } finally {
       setSaving(false);
     }
@@ -222,7 +223,6 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
       {tab === "listings" && (
         <section className="sheet max-w-3xl space-y-4 p-6">
           <h2>Job Listings</h2>
-          <p>Move all open listings back to New Finds for review.</p>
           <div className="flex flex-wrap items-center gap-3">
             <button className="primary" disabled={saving} onClick={resetListings}>Reset Job Listings</button>
             <a
@@ -241,7 +241,7 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
           {/* Regions */}
           <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs space-y-4">
             <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold text-slate-900">Target Regions & Experience Thresholds</h2>
+              <h2 className="text-base font-semibold text-slate-900">Target Regions</h2>
               <button
                 onClick={addRegion}
                 className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
@@ -256,120 +256,51 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
             </label>
             <details open={profile.restrict_locations}>
               <summary>Manage region rules</summary>
-            <div className="space-y-3">
-              {profile.regions.map((reg, idx) => (
-                <div key={reg.id} className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3">
-                  <div className="flex flex-wrap items-center gap-3">
-                    <MapPin className="h-4 w-4 text-blue-600 shrink-0" />
-                    <input
-                      value={reg.name}
-                      onChange={(e) => updateRegion(idx, { name: e.target.value, short_label: e.target.value })}
-                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-sm font-semibold text-slate-900"
-                    />
-                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer">
+              <div className="space-y-3">
+                {profile.regions.map((reg, idx) => (
+                  <div key={reg.id} className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <MapPin className="h-4 w-4 text-blue-600 shrink-0" />
                       <input
-                        type="checkbox"
-                        checked={reg.remote_global}
-                        onChange={(e) => updateRegion(idx, { remote_global: e.target.checked })}
-                      />
-                      Global remote matcher
-                    </label>
-                    <div className="ml-auto flex items-center gap-2 text-xs">
-                      <span className="text-slate-500">Max yrs (early):</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={15}
-                        value={reg.max_years_early}
-                        onChange={(e) => updateRegion(idx, { max_years_early: Number(e.target.value) })}
-                        className="w-14 rounded-lg border border-slate-200 bg-white px-2 py-1 text-center tabular-nums"
-                      />
-                      <span className="text-slate-500">Max yrs (open):</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={15}
-                        value={reg.max_years_open}
-                        onChange={(e) => updateRegion(idx, { max_years_open: Number(e.target.value) })}
-                        className="w-14 rounded-lg border border-slate-200 bg-white px-2 py-1 text-center tabular-nums"
+                        aria-label="Region name"
+                        value={reg.name}
+                        onChange={(e) => updateRegion(idx, { name: e.target.value, short_label: e.target.value })}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-sm font-semibold text-slate-900"
                       />
                       <button
+                        aria-label={`Remove region ${reg.name}`}
                         onClick={() => removeRegion(idx)}
-                        className="rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                        className="ml-auto rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                       >
                         <Trash2 className="h-4 w-4" />
                       </button>
                     </div>
+                    {!reg.remote_global && (
+                      <div>
+                        <label htmlFor={`region-keywords-${reg.id}`} className="block text-[11px] font-medium text-slate-500 mb-1">
+                          Location keywords
+                        </label>
+                        <textarea
+                          id={`region-keywords-${reg.id}`}
+                          rows={2}
+                          value={listToLines(reg.patterns)}
+                          onChange={(e) => updateRegion(idx, { patterns: linesToList(e.target.value) })}
+                          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs"
+                        />
+                      </div>
+                    )}
                   </div>
-                  {!reg.remote_global && (
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                        Location keywords / regex patterns (comma-separated)
-                      </label>
-                      <textarea
-                        rows={2}
-                        value={listToLines(reg.patterns)}
-                        onChange={(e) => updateRegion(idx, { patterns: linesToList(e.target.value) })}
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs"
-                      />
-                    </div>
-                  )}
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                      Automatic watch-out note (optional, e.g. visa reminder)
-                    </label>
-                    <input
-                      value={reg.watch_note}
-                      onChange={(e) => updateRegion(idx, { watch_note: e.target.value })}
-                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs"
-                    />
-                  </div>
-                </div>
-              ))}
-            </div></details>
+                ))}
+              </div>
+            </details>
           </div>
 
-          {/* Role & Employer Filters */}
           <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs space-y-4">
-            <h2 className="text-base font-semibold text-slate-900">Title, Seniority & Employer Filters</h2>
-            <div className="grid grid-cols-2 gap-3 text-xs text-slate-700 sm:grid-cols-4">
-              <label className="flex items-center gap-2 rounded-xl border border-slate-200 p-3 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={profile.exclude_senior_titles}
-                  onChange={(e) => setProfile({ exclude_senior_titles: e.target.checked })}
-                />
-                Exclude senior titles
-              </label>
-              <label className="flex items-center gap-2 rounded-xl border border-slate-200 p-3 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={profile.exclude_internships}
-                  onChange={(e) => setProfile({ exclude_internships: e.target.checked })}
-                />
-                Exclude internships
-              </label>
-              <label className="flex items-center gap-2 rounded-xl border border-slate-200 p-3 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={profile.exclude_phd_required}
-                  onChange={(e) => setProfile({ exclude_phd_required: e.target.checked })}
-                />
-                Exclude PhD-required
-              </label>
-              <label className="flex items-center gap-2 rounded-xl border border-slate-200 p-3 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={profile.exclude_later_grad_programs}
-                  onChange={(e) => setProfile({ exclude_later_grad_programs: e.target.checked })}
-                />
-                Exclude penultimate/2028+
-              </label>
-            </div>
+            <h2 className="text-base font-semibold text-slate-900">Role Keywords</h2>
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Role Include Keywords (title must match at least one)
+                Role Include Keywords
               </label>
               <textarea
                 rows={3}
@@ -380,7 +311,7 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Role Exclude Keywords (titles matching these are skipped)
+                Role Exclude Keywords
               </label>
               <textarea
                 rows={3}
@@ -388,19 +319,6 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
                 onChange={(e) => setProfile({ role_exclude_keywords: linesToList(e.target.value) })}
                 className="w-full rounded-xl border border-slate-200 p-3 font-mono text-xs"
               />
-            </div>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Excluded Employers (never flagged or added)
-                </label>
-                <input
-                  value={listToLines(profile.excluded_employers)}
-                  onChange={(e) => setProfile({ excluded_employers: linesToList(e.target.value) })}
-                  placeholder="e.g. Company A, Company B"
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
-                />
-              </div>
             </div>
 
             <div className="flex items-center justify-between pt-2">
@@ -482,7 +400,7 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
             </div>
             <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                API Key <span className="text-slate-400 font-normal">(or set OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY in env)</span>
+                API Key
               </label>
               <div className="flex items-center gap-2">
                 <input
@@ -515,7 +433,7 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
             </div>
             <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Custom Base URL <span className="text-slate-400 font-normal">(optional; e.g. http://localhost:11434/v1 for Ollama)</span>
+                Custom Base URL
               </label>
               <input
                 value={llm.base_url}
@@ -525,15 +443,6 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
               />
             </div>
           </div>
-
-          <label className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs text-slate-700 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={llm.auto_assess_new_finds}
-              onChange={(e) => setLlm({ auto_assess_new_finds: e.target.checked })}
-            />
-            Automatically run AI fit assessment on newly flagged roles during scans
-          </label>
 
           <div className="flex items-center justify-between pt-2">
             <button

@@ -208,11 +208,20 @@ def test_applications_listings_and_new_finds_review(tmp_path: Path, monkeypatch)
     assert dash["kpis"]["listings_total"] == 1
     assert dash["kpis"]["recent_count"] == 1
 
-    assert client.post("/api/settings/listings/reset").json() == {"moved": 1}
+    previously_applied = client.post("/api/jobs", json={
+        "company": "Example Co", "role": "Graduate Analyst", "status": "Applied",
+        "link": "https://example.com/previous-application",
+    }).json()
+    assert client.patch(f"/api/jobs/{previously_applied['id']}", json={"status": "Not started"}).status_code == 200
+
+    assert client.delete("/api/settings/listings-and-new-finds").json() == {"cleared": 3}
     assert client.get("/api/jobs?view=available").json() == []
-    assert {j["id"] for j in client.get("/api/jobs?view=recent").json()} == {nf_today_id, nf_old_id}
+    assert client.get("/api/jobs?view=recent").json() == []
     assert {j["id"] for j in client.get("/api/jobs?view=applications").json()} == apps_ids
-    assert client.post("/api/settings/listings/reset").json() == {"moved": 0}
+    history = client.get(f"/api/jobs/{previously_applied['id']}").json()
+    assert history["bucket"] == "archived"
+    assert history["applied_at"] == previously_applied["applied_at"]
+    assert client.delete("/api/settings/listings-and-new-finds").json() == {"cleared": 0}
 
 
 def test_expired_unapplied_jobs_removed_and_applied_preserved(tmp_path: Path, monkeypatch) -> None:
@@ -417,6 +426,8 @@ def test_board_search_and_withdrawals(tmp_path: Path, monkeypatch) -> None:
     assert len(listing) == len(recent) == 4
     assert {job["company"] for job in listing} == {target["name"]}
     assert {job["company"] for job in recent} == {other["name"]}
+    reviewed_links = {role["link"] for role in recent[:2]}
+    reviewed = [job for job in jobs if job["url"] in reviewed_links]
     for role, status in zip(recent, ("Skipped", "Applied")):
         client.patch(f"/api/jobs/{role['id']}", json={"status": status})
     remaining = next(job for job in jobs if job["url"] == recent[-1]["link"])
@@ -435,6 +446,27 @@ def test_board_search_and_withdrawals(tmp_path: Path, monkeypatch) -> None:
     manager._run_scan_worker(5, request)
     assert client.get("/api/jobs?view=recent").json() == []
     assert len(client.get("/api/jobs?view=available").json()) == 2
+
+    cached_match = {**remaining, "id": "cached-match", "url": "https://example.org/cached-match"}
+    cached_other = {**remaining, "id": "cached-other", "title": "Graduate Designer", "url": "https://example.org/cached-other"}
+    jobs.extend([cached_match, cached_other, *reviewed])
+    seen_before = client.get("/api/scans/seen-stats").json()["job"]
+    manager._run_scan_worker(6, ScanTriggerRequest(mark_seen_only=True))
+    assert client.get("/api/scans/seen-stats").json() == {"job": seen_before + 4}
+    assert client.delete("/api/settings/listings-and-new-finds").json() == {"cleared": 2}
+    assert client.get("/api/scans/seen-stats").json() == {"job": 0}
+    assert client.put("/api/companies/preferences", json={"name": other["name"], "preference": None}).status_code == 204
+    profile = client.get("/api/settings").json()["search_profile"]
+    profile["role_include_keywords"] = ["graduate accountant"]
+    assert client.put("/api/settings/search-rules", json=profile).status_code == 200
+    manager._run_scan_worker(7, ScanTriggerRequest())
+    assert {(job["company"], job["link"]) for job in client.get("/api/jobs?view=available").json()} == {
+        (target["name"], remaining["url"]), (target["name"], cached_match["url"]),
+    }
+    assert {(job["company"], job["link"]) for job in client.get("/api/jobs?view=recent").json()} == {
+        (other["name"], remaining["url"]), (other["name"], cached_match["url"]),
+    }
+    assert len(client.get("/api/jobs?view=applications").json()) == 1
 
 
 def test_resume_check(tmp_path: Path, monkeypatch) -> None:

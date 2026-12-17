@@ -47,9 +47,10 @@ Use **Run Scan** on the **Scans** page to check employer boards. You can also se
 
 ![Scans and Automatic Schedule](docs/screenshots/scans.png)
 
-Every filter in the scanner is editable in **Settings**—no code changes required:
-- **Target Regions**: Add or edit regions (`United States`, `United Kingdom`, `Australia`, `Remote`, or custom cities/countries), custom location keyword/regex matchers, separate max-years thresholds for early-career vs. open-level titles, priority boosts, and automatic watch-out reminders.
-- **Title, Seniority & Employer Filters**: Toggle senior-title, internship, PhD-required, and later-grad-year exclusions, edit include/exclude title keywords, boosted sectors, and excluded employers.
+Use **Settings → Regions & Rules** to edit scan filters.
+
+- **Target Regions** lets you limit scans to selected regions and edit their location keywords.
+- **Role Keywords** lets you include or exclude roles by title.
 - **Optional AI Fit Summaries**: Works out of the box with deterministic rule-based scoring and zero API keys. Optionally connect **OpenAI**, **Anthropic**, **Google Gemini**, or any **OpenAI-compatible / local Ollama** endpoint to generate tailored *"Why it fits"*, *"Watch-outs"*, Priority, and Fit ratings against your Candidate Profile.
 
 ![Settings — Target Regions and Filter Rules](docs/screenshots/settings-rules.png)

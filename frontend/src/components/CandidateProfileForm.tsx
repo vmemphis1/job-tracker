@@ -73,10 +73,7 @@ export function CandidateProfileForm({ profile, onChange }: Props) {
 
   return (
     <section className="sheet space-y-5 p-6" aria-labelledby="candidate-profile-title">
-      <div className="space-y-1">
-        <h2 id="candidate-profile-title">Candidate Profile</h2>
-        <p className="text-sm text-slate-600">Used only for AI fit assessments.</p>
-      </div>
+      <h2 id="candidate-profile-title">Candidate Profile</h2>
       <form onSubmit={importResume} className="space-y-3 border-b border-slate-200 pb-5">
         <label className="block text-sm">
           Resume · PDF, DOCX or TXT, up to 5 MB
@@ -110,9 +107,7 @@ export function CandidateProfileForm({ profile, onChange }: Props) {
             />
           </div>
           <div>
-            <label htmlFor="candidate-skills" className="block text-sm">
-              Key Skills <span className="text-slate-500">(one per line or comma-separated)</span>
-            </label>
+            <label htmlFor="candidate-skills" className="block text-sm">Key Skills</label>
             <textarea
               id="candidate-skills"
               rows={3}
@@ -122,9 +117,7 @@ export function CandidateProfileForm({ profile, onChange }: Props) {
             />
           </div>
           <div>
-            <label htmlFor="candidate-target-roles" className="block text-sm">
-              Target Roles <span className="text-slate-500">(one per line or comma-separated)</span>
-            </label>
+            <label htmlFor="candidate-target-roles" className="block text-sm">Target Roles</label>
             <textarea
               id="candidate-target-roles"
               rows={2}

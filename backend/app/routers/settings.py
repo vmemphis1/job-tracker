@@ -15,19 +15,22 @@ from app.database import (
 from app.schemas import AllSettings, CandidateProfile, LlmConfig, ScheduleConfig, SearchProfile, SearchRules
 from app.seed_data import default_search_profile
 from app.services.llm_service import test_llm_connection
-from app.services.lifecycle import AVAILABLE
+from app.services.lifecycle import OPEN_POSTINGS
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 
-@router.post("/listings/reset")
+@router.delete("/listings-and-new-finds")
 def reset_listings() -> dict[str, int]:
     with db_session() as conn:
-        cursor = conn.execute(
-            f"UPDATE jobs SET bucket='new_find', updated_at=? WHERE {AVAILABLE}",
+        # Keep application history if a post was moved back to an open list.
+        archived = conn.execute(
+            f"UPDATE jobs SET bucket='archived', updated_at=? WHERE {OPEN_POSTINGS} AND applied_at IS NOT NULL",
             (utc_now_iso(),),
         )
-        return {"moved": cursor.rowcount}
+        deleted = conn.execute(f"DELETE FROM jobs WHERE {OPEN_POSTINGS}")
+        conn.execute("DELETE FROM seen_keys WHERE kind='job'")
+        return {"cleared": archived.rowcount + deleted.rowcount}
 
 
 @router.get("", response_model=AllSettings)

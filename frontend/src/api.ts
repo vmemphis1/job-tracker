@@ -50,7 +50,7 @@ function qs(params: Record<string, string | number | boolean | undefined | null>
 }
 
 export const api = {
-  resetListings: () => request<{ moved: number }>("/api/settings/listings/reset", { method: "POST" }),
+  resetListings: () => request<{ cleared: number }>("/api/settings/listings-and-new-finds", { method: "DELETE" }),
   addToListings: (id: number) => request<Job>(`/api/jobs/${id}/add-to-listings`, { method: "POST" }),
   // Dashboard
   getDashboard: (deadlineDays = 21) =>
