@@ -11,9 +11,9 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
-  User,
 } from "lucide-react";
 import { api } from "../api";
+import { CandidateProfileForm } from "../components/CandidateProfileForm";
 import type { AllSettings, LlmConfig, RegionRule, SearchProfile } from "../types";
 
 interface Props {
@@ -21,19 +21,16 @@ interface Props {
 }
 
 function linesToList(text: string): string[] {
-  return text
-    .split(/[\n,]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  return text.split(/[\n,]/);
 }
 
 function listToLines(items: string[]): string {
-  return items.join(", ");
+  return items.join(",");
 }
 
 export function SettingsPage({ onSettingsUpdated }: Props) {
   const [settings, setSettings] = useState<AllSettings | null>(null);
-  const [tab, setTab] = useState<"profile" | "rules" | "ai">("profile");
+  const [tab, setTab] = useState<"rules" | "ai" | "listings">("rules");
   const [saving, setSaving] = useState(false);
   const [testingLlm, setTestingLlm] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -66,29 +63,57 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
     );
   };
 
-  const saveProfile = async () => {
+  const saveSearchRules = async () => {
     setSaving(true);
     setError(null);
     setMessage(null);
     try {
-      await api.updateProfile(settings.search_profile);
-      setMessage("Search profile & matching rules saved.");
+      const clean = (values: string[]) => values.map(s => s.trim()).filter(Boolean);
+      const { candidate_summary, candidate_skills, target_roles, candidate_name, ...rules } = profile;
+      await api.updateSearchRules({
+        ...rules,
+        role_include_keywords: clean(rules.role_include_keywords),
+        role_exclude_keywords: clean(rules.role_exclude_keywords),
+        excluded_employers: clean(rules.excluded_employers),
+        regions: rules.regions.map(r => ({ ...r, patterns: clean(r.patterns) })),
+      });
+      setMessage("Matching rules saved.");
       onSettingsUpdated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save profile");
+      setError(err instanceof Error ? err.message : "Failed to save matching rules.");
     } finally {
       setSaving(false);
     }
   };
 
-  const resetProfile = async () => {
-    if (!window.confirm("Reset search profile and rules back to starter defaults?")) return;
+  const resetSearchRules = async () => {
+    if (!window.confirm("Reset matching rules to starter defaults?")) return;
     setSaving(true);
+    setError(null);
+    setMessage(null);
     try {
-      const fresh = await api.resetProfile();
-      setSettings((prev) => (prev ? { ...prev, search_profile: fresh } : prev));
-      setMessage("Search profile reset to defaults.");
+      const fresh = await api.resetSearchRules();
+      setProfile(fresh);
+      setMessage("Matching rules reset to defaults.");
       onSettingsUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to reset matching rules.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const resetListings = async () => {
+    if (!window.confirm("Move all open Job Listings back to New Finds?")) return;
+    setSaving(true);
+    setMessage(null);
+    setError(null);
+    try {
+      const { moved } = await api.resetListings();
+      setMessage(moved ? `Moved ${moved} ${moved === 1 ? "role" : "roles"} to New Finds.` : "Job Listings is already empty.");
+      onSettingsUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to reset Job Listings.");
     } finally {
       setSaving(false);
     }
@@ -154,8 +179,8 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
   };
 
   const tabs = [
-    { id: "profile" as const, label: "Profile", icon: User },
     { id: "rules" as const, label: "Regions & Rules", icon: SlidersHorizontal },
+    { id: "listings" as const, label: "Job Listings", icon: RotateCcw },
     { id: "ai" as const, label: "AI (Optional)", icon: Sparkles },
   ];
 
@@ -194,69 +219,20 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
         </div>
       )}
 
-      {/* Candidate Profile */}
-      {tab === "profile" && (
-        <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs space-y-5 max-w-3xl">
-          <h2 className="text-base font-semibold text-slate-900">Candidate Profile</h2>
-          <div className="space-y-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Display Name (optional)</label>
-              <input
-                value={profile.candidate_name}
-                onChange={(e) => setProfile({ candidate_name: e.target.value })}
-                placeholder="Your name"
-                className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Candidate Summary (degrees, work rights/visas, experience, goals)
-              </label>
-              <textarea
-                rows={4}
-                value={profile.candidate_summary}
-                onChange={(e) => setProfile({ candidate_summary: e.target.value })}
-                placeholder="e.g. Early-career software engineer looking for backend, full-stack, or ML roles..."
-                className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Key Skills (comma-separated)
-              </label>
-              <input
-                value={listToLines(profile.candidate_skills)}
-                onChange={(e) => setProfile({ candidate_skills: linesToList(e.target.value) })}
-                className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Target Roles (comma-separated)
-              </label>
-              <input
-                value={listToLines(profile.target_roles)}
-                onChange={(e) => setProfile({ target_roles: linesToList(e.target.value) })}
-                className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm"
-              />
-            </div>
-          </div>
-          <div className="flex items-center justify-between pt-2">
+      {tab === "listings" && (
+        <section className="sheet max-w-3xl space-y-4 p-6">
+          <h2>Job Listings</h2>
+          <p>Move all open listings back to New Finds for review.</p>
+          <div className="flex flex-wrap items-center gap-3">
+            <button className="primary" disabled={saving} onClick={resetListings}>Reset Job Listings</button>
             <a
               href={api.exportExcelUrl}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className="inline-flex items-center gap-1.5 rounded border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
             >
               <Download className="h-3.5 w-3.5" /> Export Excel (.xlsx)
             </a>
-            <button
-              onClick={saveProfile}
-              disabled={saving}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-            >
-              <Save className="h-3.5 w-3.5" /> Save Profile
-            </button>
           </div>
-        </div>
+        </section>
       )}
 
       {/* Regions & Filter Rules */}
@@ -273,6 +249,13 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
                 <Plus className="h-3.5 w-3.5" /> Add Region
               </button>
             </div>
+            <label className="flex gap-2 text-sm">
+              <input type="checkbox" checked={profile.restrict_locations}
+                onChange={e => setProfile({ restrict_locations: e.target.checked })}/>
+              Limit scans to these regions
+            </label>
+            <details open={profile.restrict_locations}>
+              <summary>Manage region rules</summary>
             <div className="space-y-3">
               {profile.regions.map((reg, idx) => (
                 <div key={reg.id} className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3">
@@ -310,15 +293,6 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
                         onChange={(e) => updateRegion(idx, { max_years_open: Number(e.target.value) })}
                         className="w-14 rounded-lg border border-slate-200 bg-white px-2 py-1 text-center tabular-nums"
                       />
-                      <span className="text-slate-500">Score boost:</span>
-                      <input
-                        type="number"
-                        min={-2}
-                        max={3}
-                        value={reg.priority_boost}
-                        onChange={(e) => updateRegion(idx, { priority_boost: Number(e.target.value) })}
-                        className="w-14 rounded-lg border border-slate-200 bg-white px-2 py-1 text-center tabular-nums"
-                      />
                       <button
                         onClick={() => removeRegion(idx)}
                         className="rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
@@ -352,7 +326,7 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
                   </div>
                 </div>
               ))}
-            </div>
+            </div></details>
           </div>
 
           {/* Role & Employer Filters */}
@@ -418,16 +392,6 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Top Priority Sectors (+1 score boost)
-                </label>
-                <input
-                  value={listToLines(profile.top_sectors)}
-                  onChange={(e) => setProfile({ top_sectors: linesToList(e.target.value) })}
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
                   Excluded Employers (never flagged or added)
                 </label>
                 <input
@@ -441,13 +405,14 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
 
             <div className="flex items-center justify-between pt-2">
               <button
-                onClick={resetProfile}
+                onClick={resetSearchRules}
+                disabled={saving}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
               >
                 <RotateCcw className="h-3.5 w-3.5" /> Reset Defaults
               </button>
               <button
-                onClick={saveProfile}
+                onClick={saveSearchRules}
                 disabled={saving}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
               >
@@ -458,9 +423,15 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
         </div>
       )}
 
+      {tab === "ai" && (
+        <div className="max-w-3xl">
+          <CandidateProfileForm profile={profile} onChange={setProfile} />
+        </div>
+      )}
+
       {/* Optional LLM Settings */}
       {tab === "ai" && (
-        <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs space-y-5 max-w-2xl">
+        <div className="sheet space-y-5 p-6 max-w-3xl">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-semibold text-slate-900">AI Fit Summaries</h2>
             <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer shrink-0 ml-4">

@@ -6,6 +6,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 from app.database import db_session, get_all_settings, local_today_iso, utc_now_iso
+from app.job_locations import parse_job_locations
 from app.schemas import (
     BulkJobAction,
     JobCreate,
@@ -14,7 +15,7 @@ from app.schemas import (
     JobUpdate,
     ManualJsonJobItem,
 )
-from app.services.lifecycle import LISTING_STATUSES, sync_job_lifecycle
+from app.services.lifecycle import AVAILABLE, VISIBLE_NEW_FINDS, LISTING_STATUSES, sync_job_lifecycle
 from app.services.llm_service import assess_job_with_llm
 from app.services.scanner import fetch_description, infer_track, key_for_link
 
@@ -42,7 +43,7 @@ def list_jobs(
     order_map = {
         "priority": "priority ASC, COALESCE(fit, 0) DESC, COALESCE(found_date, posted_date, created_at) DESC, company ASC",
         "fit": "COALESCE(fit, 0) DESC, priority ASC, company ASC",
-        "found": "COALESCE(found_date, created_at) DESC, priority ASC",
+        "found": "date(COALESCE(found_date, created_at)) DESC, id DESC",
         "posted": "COALESCE(posted_date, '') DESC, priority ASC",
         "closes": "CASE WHEN closes_date IS NULL OR closes_date='' THEN 1 ELSE 0 END, closes_date ASC, priority ASC",
         "updated": "updated_at DESC",
@@ -61,20 +62,14 @@ def list_jobs(
             ph = ",".join("?" for _ in LISTING_STATUSES)
             clauses.append(f"bucket = 'tracked' AND status NOT IN ({ph})")
             params.extend(LISTING_STATUSES)
-        elif view == "listings":
-            ph = ",".join("?" for _ in LISTING_STATUSES)
-            clauses.append(f"bucket = 'tracked' AND status IN ({ph})")
-            params.extend(LISTING_STATUSES)
-        elif view == "new_finds":
-            clauses.append("bucket = 'new_find' AND substr(COALESCE(found_date, ''), 1, 10) = ?")
-            params.append(today)
+        elif view in ("available", "listings"):
+            clauses.append(AVAILABLE)
+        elif view in ("recent", "new_finds") or bucket == "new_find":
+            clauses.append(VISIBLE_NEW_FINDS)
         elif bucket != "all":
             clauses.append("bucket = ?")
             params.append(bucket)
 
-        if region:
-            clauses.append("lower(region) = lower(?)")
-            params.append(region)
         if status:
             clauses.append("lower(status) = lower(?)")
             params.append(status)
@@ -96,7 +91,15 @@ def list_jobs(
 
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = conn.execute(f"SELECT * FROM jobs {where_sql} ORDER BY {order_sql}", params).fetchall()
-    return [_row_to_job(r) for r in rows]
+    jobs = [_row_to_job(r) for r in rows]
+    if region:
+        key = region.casefold()
+        jobs = [
+            job for job in jobs
+            if job.region.casefold() == key
+            or any(place.country and place.country.casefold() == key for place in job.locations)
+        ]
+    return jobs
 
 
 @router.get("/facets")
@@ -105,13 +108,12 @@ def get_job_facets(bucket: str = Query(default="all")) -> dict[str, list[str]]:
     params = [] if bucket == "all" else [bucket]
     with db_session() as conn:
         sync_job_lifecycle(conn)
-        regions = [
-            r[0]
-            for r in conn.execute(
-                f"SELECT DISTINCT region FROM jobs {where} ORDER BY region ASC", params
-            ).fetchall()
-            if r[0]
-        ]
+        regions = sorted({
+            place.country
+            for row in conn.execute(f"SELECT DISTINCT location FROM jobs {where}", params)
+            for place in parse_job_locations(row["location"])
+            if place.country
+        })
         tracks = [
             r[0]
             for r in conn.execute(
@@ -151,7 +153,9 @@ def create_job(payload: JobCreate) -> JobOut:
     today = local_today_iso()
     status_val = payload.status.strip() or "Not started"
     bucket_val = payload.bucket
-    if status_val not in LISTING_STATUSES and bucket_val == "new_find":
+    if status_val == "Not started" and bucket_val == "tracked":
+        bucket_val = "new_find"
+    elif status_val not in LISTING_STATUSES and bucket_val == "new_find":
         bucket_val = "tracked"
     dedupe_key = payload.dedupe_key or (key_for_link(payload.link) if payload.link else None)
     applied_at = now if status_val in APPLIED_STATUSES else None
@@ -207,7 +211,9 @@ def import_jobs_json(items: list[ManualJsonJobItem]) -> dict[str, int]:
                     continue
             status_val = item.status.strip() or "Not started"
             bucket_val = item.bucket
-            if status_val not in LISTING_STATUSES and bucket_val == "new_find":
+            if status_val == "Not started" and bucket_val == "tracked":
+                bucket_val = "new_find"
+            elif status_val not in LISTING_STATUSES and bucket_val == "new_find":
                 bucket_val = "tracked"
             applied_at = now if status_val in APPLIED_STATUSES else None
             track = item.track or infer_track(item.role)
@@ -253,7 +259,9 @@ def update_job(job_id: int, payload: JobUpdate) -> JobOut:
         if "status" in data:
             if data["status"] in APPLIED_STATUSES and not existing["applied_at"]:
                 data["applied_at"] = now
-            if (
+            if data["status"] == "Not started" and existing["status"] not in LISTING_STATUSES:
+                data["bucket"] = "new_find"
+            elif (
                 data["status"] not in LISTING_STATUSES
                 and existing["bucket"] == "new_find"
                 and "bucket" not in data
@@ -265,6 +273,19 @@ def update_job(job_id: int, payload: JobUpdate) -> JobOut:
         conn.execute(f"UPDATE jobs SET {sets} WHERE id = ?", (*data.values(), job_id))
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         return _row_to_job(row)
+
+
+@router.post("/{job_id}/add-to-listings", response_model=JobOut)
+def add_to_listings(job_id: int) -> JobOut:
+    with db_session() as conn:
+        sync_job_lifecycle(conn)
+        updated = conn.execute(
+            f"UPDATE jobs SET bucket='tracked', updated_at=? WHERE id=? AND {VISIBLE_NEW_FINDS} RETURNING *",
+            (utc_now_iso(), job_id),
+        ).fetchone()
+        if not updated:
+            raise HTTPException(status_code=409, detail="This role is no longer in New Finds.")
+        return _row_to_job(updated)
 
 
 @router.post("/{job_id}/promote", response_model=JobOut)

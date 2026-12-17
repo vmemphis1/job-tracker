@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
+  FileText,
   Bookmark,
   Briefcase,
   Building2,
@@ -19,20 +20,15 @@ import { ExcelModal } from "./components/ExcelModal";
 import { JobDrawer } from "./components/JobDrawer";
 import { CompaniesPage } from "./pages/CompaniesPage";
 import { DashboardPage, type NavTab } from "./pages/DashboardPage";
-import { JobsPage } from "./pages/JobsPage";
-import { ListingsPage } from "./pages/ListingsPage";
-import { NewFindsPage } from "./pages/NewFindsPage";
+import { defaultJobFilters, JobsPage } from "./pages/JobsPage";
+import { ResumePage } from "./pages/ResumePage";
 import { ScansPage } from "./pages/ScansPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { WatchlistPage } from "./pages/WatchlistPage";
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>("dashboard");
-  const [jobsInitialRegion, setJobsInitialRegion] = useState<string | undefined>(undefined);
-  const [listingsInitialRegion, setListingsInitialRegion] = useState<string | undefined>(undefined);
-
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
-  const [dashLoading, setDashLoading] = useState(true);
   const [settings, setSettings] = useState<AllSettings | null>(null);
   const [scanStatus, setScanStatus] = useState<ScanStatus>({
     is_running: false,
@@ -47,6 +43,12 @@ export default function App() {
   const [addModalTarget, setAddModalTarget] = useState<AddJobTarget | null>(null);
   const [excelOpen, setExcelOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [jobFilters, setJobFilters] = useState(() => ({
+    applications: defaultJobFilters("applications"),
+    openings: defaultJobFilters("available"),
+  }));
+  const jobView = tab === "jobs" ? "applications" : tab === "new-finds" ? "recent" : "available";
+  const filterGroup = jobView === "applications" ? "applications" : "openings";
 
   const wasRunningRef = useRef(false);
 
@@ -63,11 +65,11 @@ export default function App() {
       setDashboard(d);
       setSettings(s);
       setScanStatus(d.scan_status);
-    } finally {
-      setDashLoading(false);
+    } catch (error) {
+      showToast(String(error));
     }
     setRefreshKey((k) => k + 1);
-  }, []);
+  }, [showToast]);
 
   useEffect(() => {
     refreshAll();
@@ -75,7 +77,23 @@ export default function App() {
 
   // Poll scan status while a background scan is running
   useEffect(() => {
-    if (!scanStatus.is_running) return;
+    if (!scanStatus.is_running) {
+      const idle = window.setInterval(async () => {
+        if (document.hidden) return;
+        const data = await api.getDashboard().catch(() => null);
+        if (!data) return;
+        setDashboard(data);
+        setScanStatus(data.scan_status);
+        if (
+          data.last_scan?.id !== dashboard?.last_scan?.id ||
+          data.kpis.available_count !== dashboard?.kpis.available_count ||
+          data.kpis.recent_count !== dashboard?.kpis.recent_count
+        ) {
+          setRefreshKey((k) => k + 1);
+        }
+      }, 30000);
+      return () => window.clearInterval(idle);
+    }
     wasRunningRef.current = true;
     const timer = window.setInterval(async () => {
       try {
@@ -91,7 +109,7 @@ export default function App() {
       }
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [scanStatus.is_running, refreshAll, showToast]);
+  }, [scanStatus.is_running, refreshAll, showToast, dashboard]);
 
   const handleQuickTriggerScan = async () => {
     try {
@@ -101,33 +119,13 @@ export default function App() {
         dry_run: false,
       });
       setScanStatus(res.status);
+      if (!res.status.is_running) await refreshAll();
       showToast("Live scan started...");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Could not start scan");
     }
   };
 
-  const handleNavigate = (nextTab: NavTab, opts?: { region?: string }) => {
-    if (nextTab === "jobs") {
-      setJobsInitialRegion(opts?.region);
-    } else if (nextTab === "listings") {
-      setListingsInitialRegion(opts?.region);
-    }
-    setTab(nextTab);
-  };
-
-  const handleQuickPromoteFind = async (id: number) => {
-    await api.promoteJob(id, { status: "Applied" });
-    await refreshAll();
-    showToast("Moved to Applications");
-  };
-
-  const regions = settings?.search_profile.regions.map((r) => r.name) || [
-    "United States",
-    "United Kingdom",
-    "Australia",
-    "Remote",
-  ];
   const llmEnabled = settings?.llm_config.enabled ?? false;
   const kpis = dashboard?.kpis;
   const showImport = dashboard !== null && !dashboard.has_imported;
@@ -141,25 +139,28 @@ export default function App() {
   }> = [
     { id: "dashboard", label: "Overview", icon: LayoutDashboard },
     { id: "jobs", label: "Applications", icon: Briefcase, badge: kpis?.applications_total },
-    { id: "listings", label: "Job Listings", icon: ClipboardList, badge: kpis?.listings_total },
+    { id: "listings", label: "Job Listings", icon: ClipboardList, badge: kpis?.available_count },
     {
       id: "new-finds",
       label: "New Finds",
       icon: Inbox,
-      badge: kpis?.new_finds_unreviewed,
-      badgeTone: kpis && kpis.new_finds_unreviewed > 0 ? "bg-blue-600 text-white" : undefined,
+      badge: kpis?.recent_count,
+      badgeTone: kpis && kpis.recent_count > 0 ? "bg-blue-600 text-white" : undefined,
     },
     { id: "watchlist", label: "Watchlist", icon: Bookmark, badge: kpis?.watchlist_watching },
-    { id: "companies", label: "Employers", icon: Building2, badge: kpis?.companies_enabled },
+    { id: "resume", label: "Resume check", icon: FileText },
+    { id: "companies", label: "Employers", icon: Building2 },
     { id: "scans", label: "Scans", icon: Activity },
     { id: "settings", label: "Settings", icon: Settings },
   ];
 
   return (
-    <div className="flex min-h-screen bg-[#F6F7F9] text-slate-900">
+    <div className="workspace flex min-h-screen bg-[#f4f6f8] text-slate-900">
       {/* Sidebar */}
-      <aside className="sticky top-0 flex h-screen w-60 shrink-0 flex-col border-r border-slate-200/90 bg-white">
-        {/* Navigation */}
+      <aside className="sticky top-0 flex h-screen w-56 shrink-0 flex-col border-r border-slate-200/90 bg-white">
+        <div className="brand">
+          <Briefcase size={20} /> Job Tracker
+        </div>
         <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-5">
           {navItems.map((item) => {
             const Icon = item.icon;
@@ -167,7 +168,8 @@ export default function App() {
             return (
               <button
                 key={item.id}
-                onClick={() => handleNavigate(item.id)}
+                aria-current={active ? "page" : undefined}
+                onClick={() => setTab(item.id)}
                 className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-[13px] font-medium transition ${
                   active
                     ? "bg-slate-900 text-white shadow-xs"
@@ -181,9 +183,7 @@ export default function App() {
                 {item.badge !== undefined && item.badge > 0 && (
                   <span
                     className={`ml-2 rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums ${
-                      active
-                        ? "bg-white/20 text-white"
-                        : item.badgeTone || "bg-slate-100 text-slate-600"
+                      active ? "bg-white/20 text-white" : item.badgeTone || "bg-slate-100 text-slate-600"
                     }`}
                   >
                     {item.badge}
@@ -216,7 +216,7 @@ export default function App() {
               <Play className="h-3.5 w-3.5 fill-current" />
             )}
             <span className="truncate">
-              {scanStatus.is_running ? scanStatus.phase + "..." : "Run Live Scan"}
+              {scanStatus.is_running ? scanStatus.phase + "..." : "Run scan"}
             </span>
           </button>
         </div>
@@ -228,67 +228,44 @@ export default function App() {
           {tab === "dashboard" && (
             <DashboardPage
               data={dashboard}
-              loading={dashLoading}
-              showImport={showImport}
-              onNavigate={handleNavigate}
-              onOpenExcel={() => setExcelOpen(true)}
-              onTriggerScan={handleQuickTriggerScan}
-              onQuickStatusJob={async (id, status) => {
-                await api.updateJob(id, { status });
-                await refreshAll();
-              }}
-              onQuickPromoteFind={handleQuickPromoteFind}
+              onNavigate={setTab}
+              onJob={(id) =>
+                api
+                  .getJob(id)
+                  .then(setSelectedJob)
+                  .catch((e) => showToast(e.message))
+              }
             />
           )}
-
-          {tab === "jobs" && (
+          {tab === "resume" && <ResumePage />}
+          {(tab === "jobs" || tab === "listings" || tab === "new-finds") && (
             <JobsPage
-              initialRegion={jobsInitialRegion}
-              regions={regions}
+              key={tab}
+              view={jobView}
+              filters={jobFilters[filterGroup]}
+              onFiltersChange={(patch) =>
+                setJobFilters((current) => ({
+                  ...current,
+                  [filterGroup]: { ...current[filterGroup], ...patch },
+                }))
+              }
               refreshKey={refreshKey}
               onSelectJob={setSelectedJob}
-              onOpenAdd={() => setAddModalTarget("applications")}
-              onMutated={refreshAll}
-            />
-          )}
-
-          {tab === "listings" && (
-            <ListingsPage
-              initialRegion={listingsInitialRegion}
-              regions={regions}
-              refreshKey={refreshKey}
-              onSelectJob={setSelectedJob}
-              onOpenAdd={() => setAddModalTarget("listings")}
-              onMutated={refreshAll}
-              onNotify={showToast}
-            />
-          )}
-
-          {tab === "new-finds" && (
-            <NewFindsPage
-              regions={regions}
-              scanStatus={scanStatus}
-              refreshKey={refreshKey}
-              onTriggerScan={handleQuickTriggerScan}
-              onOpenAdd={() => setAddModalTarget("new_finds")}
-              onSelectJob={setSelectedJob}
+              onOpenAdd={() => setAddModalTarget(tab === "jobs" ? "applications" : "new_finds")}
               onMutated={refreshAll}
               onNotify={showToast}
             />
           )}
 
           {tab === "watchlist" && (
-            <WatchlistPage regions={regions} refreshKey={refreshKey} onMutated={refreshAll} />
+            <WatchlistPage refreshKey={refreshKey} onMutated={refreshAll} />
           )}
 
-          {tab === "companies" && (
-            <CompaniesPage refreshKey={refreshKey} onMutated={refreshAll} />
-          )}
+          {tab === "companies" && <CompaniesPage refreshKey={refreshKey} onMutated={refreshAll} />}
 
           {tab === "scans" && (
             <ScansPage
               scanStatus={scanStatus}
-              llmEnabled={llmEnabled}
               refreshKey={refreshKey}
               onScanStarted={async () => {
                 setScanStatus(await api.getScanStatus());
@@ -303,7 +280,7 @@ export default function App() {
       {/* Slide-over Job Inspector */}
       <JobDrawer
         job={selectedJob}
-        regions={regions}
+
         llmEnabled={llmEnabled}
         onClose={() => setSelectedJob(null)}
         onUpdated={(updated) => {
@@ -320,8 +297,8 @@ export default function App() {
       {/* Add Job Modal */}
       <AddJobModal
         open={addModalTarget !== null}
-        defaultTarget={addModalTarget || "listings"}
-        regions={regions}
+        defaultTarget={addModalTarget || "new_finds"}
+
         onClose={() => setAddModalTarget(null)}
         onCreated={() => {
           refreshAll();

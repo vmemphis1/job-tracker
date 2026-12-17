@@ -1,28 +1,23 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
-  ArrowRightCircle,
   ExternalLink,
   Loader2,
   Plus,
-  Search,
   Trash2,
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { OpeningDate, OpeningStatus } from "../components/OpeningDate";
 import { WATCHLIST_STATUSES, type Priority, type WatchlistItem } from "../types";
-import { InlineStatusSelect, PriorityBadge } from "../components/Badge";
 
 interface Props {
-  regions: string[];
   refreshKey: number;
   onMutated: () => void;
 }
 
-export function WatchlistPage({ regions, refreshKey, onMutated }: Props) {
+export function WatchlistPage({ refreshKey, onMutated }: Props) {
   const [items, setItems] = useState<WatchlistItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [q, setQ] = useState("");
-  const [statusFilter, setStatusFilter] = useState("");
   const [editing, setEditing] = useState<Partial<WatchlistItem> | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -38,39 +33,6 @@ export function WatchlistPage({ regions, refreshKey, onMutated }: Props) {
   useEffect(() => {
     load();
   }, [refreshKey]);
-
-  const rejectedCount = useMemo(
-    () => items.filter((w) => w.status === "Rejected").length,
-    [items]
-  );
-
-  const [showRejected, setShowRejected] = useState(false);
-
-  const filtered = useMemo(() => {
-    const query = q.trim().toLowerCase();
-    return items.filter((w) => {
-      if (!showRejected && statusFilter !== "Rejected" && w.status === "Rejected") return false;
-      if (statusFilter && w.status !== statusFilter) return false;
-      if (query) {
-        const hay = `${w.company} ${w.program} ${w.location} ${w.expected_open}`.toLowerCase();
-        if (!hay.includes(query)) return false;
-      }
-      return true;
-    });
-  }, [items, q, statusFilter, showRejected]);
-
-  const handleStatusChange = async (item: WatchlistItem, status: string) => {
-    setItems((prev) => prev.map((x) => (x.id === item.id ? { ...x, status } : x)));
-    await api.updateWatchlist(item.id, { status });
-    onMutated();
-  };
-
-  const handlePromote = async (item: WatchlistItem) => {
-    const region = regions[0] || item.location || "";
-    await api.promoteWatchlist(item.id, { region, level: "Graduate", status: "Not started" });
-    await load();
-    onMutated();
-  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -108,13 +70,9 @@ export function WatchlistPage({ regions, refreshKey, onMutated }: Props) {
               company: "",
               program: "",
               location: "",
-              track: "SWE",
-              expected_open: "",
-              why_watch: "",
-              eligibility_notes: "",
+              track: "",
               link: "",
               status: "Watching",
-              notes: "",
             })
           }
           className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-blue-700"
@@ -123,45 +81,11 @@ export function WatchlistPage({ regions, refreshKey, onMutated }: Props) {
         </button>
       </div>
 
-      {/* Filters */}
-      <div className="flex flex-wrap items-center gap-2.5 rounded-2xl border border-slate-200 bg-white p-3 shadow-2xs">
-        <div className="relative flex-1 min-w-[200px]">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          <input
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder="Search employer, program, expected opening..."
-            className="w-full rounded-xl border border-slate-200 bg-slate-50/70 py-1.5 pl-9 pr-3 text-sm focus:border-blue-500 focus:bg-white focus:outline-none"
-          />
-        </div>
-        <select
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
-          className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700"
-        >
-          <option value="">All statuses</option>
-          {WATCHLIST_STATUSES.map((s) => (
-            <option key={s} value={s}>{s}</option>
-          ))}
-        </select>
-        {rejectedCount > 0 && (
-          <label className="inline-flex items-center gap-1.5 px-2 text-xs text-slate-600 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={showRejected}
-              onChange={(e) => setShowRejected(e.target.checked)}
-              className="rounded border-slate-300"
-            />
-            Show rejected ({rejectedCount})
-          </label>
-        )}
-      </div>
-
       {loading ? (
         <div className="flex h-48 items-center justify-center text-slate-400">
           <Loader2 className="h-6 w-6 animate-spin" />
         </div>
-      ) : filtered.length === 0 ? (
+      ) : items.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white py-14 text-center text-sm text-slate-500">
           No watchlist programs found.
         </div>
@@ -171,69 +95,55 @@ export function WatchlistPage({ regions, refreshKey, onMutated }: Props) {
             <table className="w-full border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                  <th className="w-12 px-4 py-3">Pri</th>
                   <th className="px-3 py-3">Employer & Program</th>
-                  <th className="px-3 py-3">Expected to Open</th>
+                  <th className="px-3 py-3">Expected</th>
+                  <th className="px-3 py-3">Open</th>
                   <th className="px-3 py-3">Location</th>
-                  <th className="px-3 py-3">Status</th>
-                  <th className="px-4 py-3 text-right">Actions</th>
+                  <th scope="col" className="px-4 py-3"><span className="sr-only">Delete</span></th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filtered.map((item) => (
+                {items.map((item) => (
                   <tr
                     key={item.id}
                     onClick={() => setEditing(item)}
                     className="cursor-pointer transition hover:bg-blue-50/30"
                   >
-                    <td className="px-4 py-3">
-                      <PriorityBadge priority={item.priority} />
-                    </td>
                     <td className="max-w-md px-3 py-3">
                       <div className="font-semibold text-slate-900">{item.company}</div>
-                      <div className="text-sm text-slate-700">{item.program}</div>
-                    </td>
-                    <td className="px-3 py-3 whitespace-nowrap">
-                      <span className="rounded-md bg-sky-50 px-2 py-0.5 text-xs font-medium text-sky-800">
-                        {item.expected_open || "TBD"}
-                      </span>
-                    </td>
-                    <td className="px-3 py-3 text-xs text-slate-700">
-                      {item.location || "—"}
-                    </td>
-                    <td className="px-3 py-3 whitespace-nowrap">
-                      <InlineStatusSelect
-                        value={item.status}
-                        options={WATCHLIST_STATUSES}
-                        onChange={(next) => handleStatusChange(item, next)}
-                      />
-                    </td>
-                    <td className="px-4 py-3 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                      <div className="inline-flex items-center gap-1.5">
-                        <button
-                          onClick={() => handlePromote(item)}
-                          title="Program opened — add to Job Listings"
-                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100"
-                        >
-                          <ArrowRightCircle className="h-3.5 w-3.5" /> To Listings
-                        </button>
+                      <div className="flex items-center gap-2 text-sm text-slate-700">
+                        {item.program}
                         {item.link && (
                           <a
                             href={item.link}
                             target="_blank"
                             rel="noreferrer"
-                            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-blue-600"
+                            onClick={(event) => event.stopPropagation()}
+                            aria-label={"Open posting for " + item.program}
+                            className="rounded p-1 text-slate-500 hover:text-blue-700"
                           >
-                            <ExternalLink className="h-4 w-4" />
+                            <ExternalLink className="h-3.5 w-3.5" />
                           </a>
                         )}
-                        <button
-                          onClick={() => handleDelete(item.id)}
-                          className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
                       </div>
+                    </td>
+                    <td className="px-3 py-3">
+                      <OpeningDate opening={item.opening} />
+                    </td>
+                    <td className="px-3 py-3"><OpeningStatus program={item} /></td>
+                    <td className="px-3 py-3 text-xs text-slate-700">
+                      {item.location || "—"}
+                    </td>
+                    <td className="px-4 py-3 text-right" onClick={(event) => event.stopPropagation()}>
+                      <button
+                        type="button"
+                        aria-label={"Delete " + item.program}
+                        title="Delete program"
+                        onClick={() => handleDelete(item.id)}
+                        className="rounded p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-700"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -286,43 +196,60 @@ export function WatchlistPage({ regions, refreshKey, onMutated }: Props) {
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Expected to open</label>
-                <input
-                  value={editing.expected_open || ""}
-                  onChange={(e) => setEditing({ ...editing, expected_open: e.target.value })}
-                  placeholder="e.g. Early 2027, ~1 Mar 2027"
-                  className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm"
-                />
+                <label className="block text-xs font-medium text-slate-600 mb-1" htmlFor="confirmed-open">
+                  Confirmed opening date
+                </label>
+                <input id="confirmed-open" type="date" value={editing.confirmed_open_date || ""}
+                  onChange={(e) => setEditing({ ...editing, confirmed_open_date: e.target.value || null })}
+                  className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm"/>
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Location</label>
-                <input
-                  value={editing.location || ""}
+                <label className="block text-xs font-medium text-slate-600 mb-1" htmlFor="previous-open">
+                  Previous round opening date
+                </label>
+                <input id="previous-open" type="date" value={editing.previous_open_date || ""}
+                  onChange={(e) => setEditing({ ...editing, previous_open_date: e.target.value || null })}
+                  className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm"/>
+              </div>
+              {editing.previous_open_date && (
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-600 mb-1" htmlFor="opening-source">
+                    Previous round source URL
+                  </label>
+                  <input id="opening-source" type="url" value={editing.previous_open_source || ""}
+                    onChange={(e) => setEditing({ ...editing, previous_open_source: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm"/>
+                </div>
+              )}
+              {editing.expected_open && (
+                <details className="sm:col-span-2 text-xs text-slate-600">
+                  <summary>Imported opening note</summary>
+                  <p className="mt-1">{editing.expected_open}</p>
+                </details>
+              )}
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1" htmlFor="program-location">
+                  Location
+                </label>
+                <input id="program-location" value={editing.location || ""}
                   onChange={(e) => setEditing({ ...editing, location: e.target.value })}
-                  className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm"
-                />
+                  className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm"/>
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Priority</label>
-                <select
-                  value={editing.priority || "B"}
-                  onChange={(e) => setEditing({ ...editing, priority: e.target.value as Priority })}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm"
-                >
-                  <option value="A">A — High</option>
-                  <option value="B">B — Medium</option>
-                  <option value="C">C — Low</option>
-                </select>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Closing date</label>
+                <input type="date" className="w-full border p-2 text-sm" value={editing.closes_date || ""}
+                  onChange={e => setEditing({ ...editing, closes_date: e.target.value })}/>
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Status</label>
+                <label htmlFor="program-status" className="block text-xs font-medium text-slate-600 mb-1">Status</label>
                 <select
+                  id="program-status"
                   value={editing.status || "Watching"}
                   onChange={(e) => setEditing({ ...editing, status: e.target.value })}
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm"
                 >
                   {WATCHLIST_STATUSES.map((s) => (
-                    <option key={s} value={s}>{s}</option>
+                    <option key={s} value={s}>{s === "Opened" ? "Opened (confirmed)" : s}</option>
                   ))}
                 </select>
               </div>
@@ -340,33 +267,6 @@ export function WatchlistPage({ regions, refreshKey, onMutated }: Props) {
                   value={editing.link || ""}
                   onChange={(e) => setEditing({ ...editing, link: e.target.value })}
                   className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-slate-600 mb-1">Why watch it</label>
-                <textarea
-                  rows={2}
-                  value={editing.why_watch || ""}
-                  onChange={(e) => setEditing({ ...editing, why_watch: e.target.value })}
-                  className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-slate-600 mb-1">Eligibility / requirements</label>
-                <textarea
-                  rows={2}
-                  value={editing.eligibility_notes || ""}
-                  onChange={(e) => setEditing({ ...editing, eligibility_notes: e.target.value })}
-                  className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-slate-600 mb-1">Personal notes</label>
-                <textarea
-                  rows={2}
-                  value={editing.notes || ""}
-                  onChange={(e) => setEditing({ ...editing, notes: e.target.value })}
-                  className="w-full rounded-lg border border-amber-200 bg-amber-50/40 px-3 py-1.5 text-sm"
                 />
               </div>
             </div>

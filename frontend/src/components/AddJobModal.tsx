@@ -1,28 +1,24 @@
 import React, { useEffect, useState } from "react";
 import { Loader2, Plus, Upload, X } from "lucide-react";
 import { api } from "../api";
-import { JOB_STATUSES, LISTING_STATUSES, type Job, type JobBucket, type Priority } from "../types";
+import { JOB_STATUSES, LISTING_STATUSES, type Job, type JobBucket } from "../types";
 
-export type AddJobTarget = "applications" | "listings" | "new_finds";
+export type AddJobTarget = "applications" | "new_finds";
 
 interface Props {
   open: boolean;
   defaultTarget: AddJobTarget;
-  regions: string[];
   onClose: () => void;
   onCreated: (job?: Job) => void;
 }
 
-export function AddJobModal({ open, defaultTarget, regions, onClose, onCreated }: Props) {
+export function AddJobModal({ open, defaultTarget, onClose, onCreated }: Props) {
   const [mode, setMode] = useState<"form" | "json">("form");
   const [company, setCompany] = useState("");
   const [role, setRole] = useState("");
   const [location, setLocation] = useState("");
-  const [region, setRegion] = useState(regions[0] || "");
-  const [track, setTrack] = useState("SWE");
-  const [level, setLevel] = useState("Graduate");
-  const [priority, setPriority] = useState<Priority>("B");
-  const [fit, setFit] = useState<string>("");
+  const [track, setTrack] = useState("");
+  const [level, setLevel] = useState("");
   const [pay, setPay] = useState("");
   const [closesDate, setClosesDate] = useState("");
   const [source, setSource] = useState("Manual");
@@ -38,13 +34,12 @@ export function AddJobModal({ open, defaultTarget, regions, onClose, onCreated }
   useEffect(() => {
     if (!open) return;
     setError(null);
-    setRegion((curr) => curr || regions[0] || "");
     if (defaultTarget === "applications") {
       setStatus("Applied");
     } else {
       setStatus("Not started");
     }
-  }, [open, defaultTarget, regions]);
+  }, [open, defaultTarget]);
 
   if (!open) return null;
 
@@ -62,11 +57,8 @@ export function AddJobModal({ open, defaultTarget, regions, onClose, onCreated }
         company,
         role,
         location,
-        region,
         track,
         level,
-        priority,
-        fit: fit ? Number(fit) : null,
         pay: pay || "Not stated",
         closes_date: closesDate || null,
         source,
@@ -78,6 +70,12 @@ export function AddJobModal({ open, defaultTarget, regions, onClose, onCreated }
       onCreated(created);
       onClose();
       setCompany("");
+      setTrack("");
+      setLevel("");
+      setLocation("");
+      setPay("");
+      setClosesDate("");
+      setSource("Manual");
       setRole("");
       setLink("");
       setWhyFits("");
@@ -173,22 +171,9 @@ export function AddJobModal({ open, defaultTarget, regions, onClose, onCreated }
                   <input
                     value={location}
                     onChange={(e) => setLocation(e.target.value)}
-                    placeholder="e.g. New York (hybrid)"
+                    placeholder="e.g. New York City, United States"
                     className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
                   />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Region</label>
-                  <select
-                    value={region}
-                    onChange={(e) => setRegion(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
-                  >
-                    <option value="">General</option>
-                    {regions.map((r) => (
-                      <option key={r} value={r}>{r}</option>
-                    ))}
-                  </select>
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">Status</label>
@@ -199,31 +184,6 @@ export function AddJobModal({ open, defaultTarget, regions, onClose, onCreated }
                   >
                     {JOB_STATUSES.map((s) => (
                       <option key={s} value={s}>{s}</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Priority</label>
-                  <select
-                    value={priority}
-                    onChange={(e) => setPriority(e.target.value as Priority)}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
-                  >
-                    <option value="A">A — High</option>
-                    <option value="B">B — Medium</option>
-                    <option value="C">C — Low</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Fit (1–5)</label>
-                  <select
-                    value={fit}
-                    onChange={(e) => setFit(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
-                  >
-                    <option value="">Unrated</option>
-                    {[5, 4, 3, 2, 1].map((n) => (
-                      <option key={n} value={n}>{n} / 5</option>
                     ))}
                   </select>
                 </div>
@@ -312,13 +272,13 @@ export function AddJobModal({ open, defaultTarget, regions, onClose, onCreated }
               <p className="text-xs text-slate-600">
                 Paste a JSON array of objects (with <code className="rounded bg-slate-100 px-1">company</code>,{" "}
                 <code className="rounded bg-slate-100 px-1">role</code>,{" "}
-                <code className="rounded bg-slate-100 px-1">link</code>, plus optional priority, region, pay, why, watch).
+                <code className="rounded bg-slate-100 px-1">link</code>, plus optional location, priority, pay, why, watch).
               </p>
               <textarea
                 rows={10}
                 value={jsonText}
                 onChange={(e) => setJsonText(e.target.value)}
-                placeholder={'[\n  {"company": "Acme", "role": "Graduate SWE", "region": "Remote", "link": "https://...", "priority": "A"}\n]'}
+                placeholder={'[\n  {"company": "Acme", "role": "Graduate Engineer", "location": "Brisbane, Australia", "link": "https://..."}\n]'}
                 className="w-full rounded-xl border border-slate-200 p-3 font-mono text-xs focus:border-blue-500 focus:outline-none"
               />
               <div className="flex justify-end gap-2">

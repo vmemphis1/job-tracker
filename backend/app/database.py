@@ -22,12 +22,26 @@ def local_today_iso() -> str:
     return date.today().isoformat()
 
 
+def employer_key(name: str | None) -> str:
+    return " ".join((name or "").split()).casefold()
+
+
+def scan_companies(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        """SELECT c.*, p.preference
+           FROM companies c LEFT JOIN employer_preferences p ON p.name_key=employer_key(c.name)
+           WHERE c.enabled=1 AND coalesce(p.preference, '')!='avoid'"""
+    )
+    return [dict(row) | {"targeted": bool(row["targeted"] or row["preference"] == "favourite")} for row in rows]
+
+
 def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     path = db_path or DB_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
     _restrict_to_owner(path)
     conn.row_factory = sqlite3.Row
+    conn.create_function("employer_key", 1, employer_key, deterministic=True)
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA busy_timeout=15000;")
@@ -147,6 +161,12 @@ CREATE TABLE IF NOT EXISTS companies (
     UNIQUE(ats, token)
 );
 
+CREATE TABLE IF NOT EXISTS employer_preferences (
+    name_key TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    preference TEXT NOT NULL CHECK (preference IN ('favourite', 'avoid'))
+);
+
 CREATE TABLE IF NOT EXISTS seen_keys (
     kind TEXT NOT NULL,
     key TEXT NOT NULL,
@@ -183,6 +203,15 @@ def init_db(db_path: Path | None = None, seed_companies: bool = True) -> None:
     now = utc_now_iso()
     with db_session(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        for table, column, definition in (
+            ("watchlist_items", "closes_date", "TEXT NOT NULL DEFAULT ''"),
+            ("watchlist_items", "confirmed_open_date", "TEXT"),
+            ("watchlist_items", "previous_open_date", "TEXT"),
+            ("watchlist_items", "previous_open_source", "TEXT NOT NULL DEFAULT ''"),
+            ("companies", "targeted", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if column not in {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
         # Ensure default settings exist
         defaults = {
@@ -219,7 +248,28 @@ def init_db(db_path: Path | None = None, seed_companies: bool = True) -> None:
                     (now,),
                 )
 
-        from app.services.lifecycle import sync_job_lifecycle
+        if not load_setting(conn, "_employer_preferences_migrated"):
+            conn.execute(
+                """INSERT OR IGNORE INTO employer_preferences (name_key, name, preference)
+                   SELECT employer_key(name), name, CASE WHEN enabled=0 THEN 'avoid' ELSE 'favourite' END
+                   FROM companies WHERE enabled=0 OR targeted=1
+                   ORDER BY enabled ASC"""
+            )
+            save_setting(conn, "_employer_preferences_migrated", {"enabled": True})
+
+        from app.services.lifecycle import AVAILABLE, sync_job_lifecycle
+
+        # Older versions put unreviewed discoveries into Job Listings automatically.
+        if not load_setting(conn, "_listing_review_enabled"):
+            conn.execute(
+                f"""UPDATE jobs SET bucket='new_find' WHERE {AVAILABLE} AND NOT EXISTS (
+                    SELECT 1 FROM companies c
+                    WHERE c.targeted=1 AND c.enabled=1
+                    AND substr(jobs.dedupe_key, 1, length(c.ats || ':' || c.token || ':'))
+                        = c.ats || ':' || c.token || ':'
+                )"""
+            )
+            save_setting(conn, "_listing_review_enabled", {"enabled": True})
 
         sync_job_lifecycle(conn)
 

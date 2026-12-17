@@ -4,19 +4,34 @@ import sqlite3
 
 from app.database import local_today_iso, utc_now_iso
 
-LISTING_STATUSES = ("Not started", "Skipped", "Not for me")
+AVAILABLE = "bucket='tracked' AND status='Not started'"
+NEW_FINDS = "bucket='new_find' AND status='Not started'"
+OPEN_POSTINGS = f"({AVAILABLE} OR {NEW_FINDS})"
+VISIBLE_NEW_FINDS = f"""{NEW_FINDS} AND NOT EXISTS (
+    SELECT 1 FROM employer_preferences p
+    WHERE p.name_key=employer_key(jobs.company) AND p.preference='avoid'
+)"""
+
+LISTING_STATUSES = ("Not started", "Closed", "Skipped", "Not for me")
 APPLIED_DEADLINE_PROTECTED_STATUSES = ("Applied", "Online assessment", "Interviewing", "Offer", "Rejected")
 
 
 def sync_job_lifecycle(conn: sqlite3.Connection, today_iso: str | None = None) -> dict[str, int]:
     """Enforce automatic job lifecycle transitions:
     1. Any new_find given an application status moves into tracked Applications.
-    2. Any new_find whose found_date is before today rolls over into tracked (Job Listings).
-    3. Any job whose closes_date is before today and is not applied/protected is deleted
+    2. Any job whose closes_date is before today and is not applied/protected is deleted
        (preserving its dedupe_key in seen_keys so future scans do not re-add it).
     """
     today = today_iso or local_today_iso()
     now = utc_now_iso()
+
+    conn.execute(
+        """UPDATE watchlist_items AS w SET status='Applied', updated_at=?
+           WHERE status IN ('Watching','Opened') AND EXISTS (
+             SELECT 1 FROM jobs j WHERE j.applied_at IS NOT NULL
+             AND (j.dedupe_key='watchlist:' || w.id OR j.dedupe_key LIKE 'watchlist:' || w.id || ':%')
+           )""", (now,)
+    )
 
     # Step A: promote active new_finds (e.g. Shortlisted / In progress / Applied / etc.)
     listing_placeholders = ",".join("?" for _ in LISTING_STATUSES)
@@ -32,20 +47,7 @@ def sync_job_lifecycle(conn: sqlite3.Connection, today_iso: str | None = None) -
             (now, *active_ids),
         )
 
-    # Step B: roll over lapsed new_finds (found before today or missing found_date) into Job Listings
-    rollover_rows = conn.execute(
-        "SELECT id FROM jobs WHERE bucket='new_find' AND (found_date IS NULL OR found_date = '' OR substr(found_date, 1, 10) < ?)",
-        (today,),
-    ).fetchall()
-    rollover_ids = [r["id"] for r in rollover_rows]
-    if rollover_ids:
-        ph = ",".join("?" for _ in rollover_ids)
-        conn.execute(
-            f"UPDATE jobs SET bucket='tracked', updated_at=? WHERE id IN ({ph})",
-            (now, *rollover_ids),
-        )
-
-    # Step C: remove expired unapplied jobs while recording their dedupe_key in seen_keys
+    # Remove expired unapplied jobs while recording their dedupe_key in seen_keys.
     prot_placeholders = ",".join("?" for _ in APPLIED_DEADLINE_PROTECTED_STATUSES)
     expired_rows = conn.execute(
         f"""
@@ -73,6 +75,18 @@ def sync_job_lifecycle(conn: sqlite3.Connection, today_iso: str | None = None) -
 
     return {
         "promoted_active": len(active_ids),
-        "rolled_over": len(rollover_ids),
         "expired_removed": len(expired_rows),
     }
+
+
+def archive_withdrawn(conn: sqlite3.Connection, boards: dict[str, set[str]], now: str) -> None:
+    """Only reconcile boards that returned a complete snapshot, before search filters."""
+    missing = []
+    for row in conn.execute(f"SELECT id, dedupe_key FROM jobs WHERE {OPEN_POSTINGS}"):
+        key = row["dedupe_key"] or ""
+        prefix = key.rpartition(":")[0] + ":"
+        if prefix in boards and key not in boards[prefix]:
+            missing.append((now, row["id"]))
+    conn.executemany(
+        f"UPDATE jobs SET bucket='archived', updated_at=? WHERE id=? AND {OPEN_POSTINGS}", missing
+    )

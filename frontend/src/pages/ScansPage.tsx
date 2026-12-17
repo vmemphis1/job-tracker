@@ -6,7 +6,6 @@ import {
   ChevronRight,
   Clock,
   ExternalLink,
-  EyeOff,
   Loader2,
   Play,
   RefreshCw,
@@ -15,25 +14,20 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type { ScanRun, ScanStatus, ScheduleConfig } from "../types";
-import { PriorityBadge } from "../components/Badge";
 
 interface Props {
   scanStatus: ScanStatus;
-  llmEnabled: boolean;
   refreshKey: number;
   onScanStarted: () => void;
 }
 
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
-export function ScansPage({ scanStatus, llmEnabled, refreshKey, onScanStarted }: Props) {
+export function ScansPage({ scanStatus, refreshKey, onScanStarted }: Props) {
   const [runs, setRuns] = useState<ScanRun[]>([]);
   const [seenJobsCount, setSeenJobsCount] = useState(0);
   const [schedule, setSchedule] = useState<ScheduleConfig | null>(null);
   const [expandedId, setExpandedId] = useState<number | null>(null);
-
-  const [dryRun, setDryRun] = useState(false);
-  const [autoAi, setAutoAi] = useState(false);
 
   const [savingSchedule, setSavingSchedule] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -51,19 +45,16 @@ export function ScansPage({ scanStatus, llmEnabled, refreshKey, onScanStarted }:
     load();
   }, [refreshKey, scanStatus.is_running]);
 
-  const handleRun = async (markSeenOnly = false) => {
+  const handleRun = async () => {
     setError(null);
     setMsg(null);
     try {
       await api.triggerScan({
         include_jobs: true,
         include_phd: false,
-        dry_run: markSeenOnly ? false : dryRun,
-        auto_assess_ai: autoAi,
-        mark_seen_only: markSeenOnly,
       });
       onScanStarted();
-      setMsg(markSeenOnly ? "Baseline scan started..." : "Scan started in background.");
+      setMsg("Scan started in background.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not start scan");
     }
@@ -123,49 +114,18 @@ export function ScansPage({ scanStatus, llmEnabled, refreshKey, onScanStarted }:
         {/* Manual Trigger */}
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
           <h2 className="text-sm font-semibold text-slate-900">On-Demand Scan</h2>
-          <div className="grid grid-cols-2 gap-2.5 text-xs text-slate-700">
-            <label className="flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={dryRun}
-                onChange={(e) => setDryRun(e.target.checked)}
-                className="rounded border-slate-300"
-              />
-              Dry Run
-            </label>
-            <label
-              className={`flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 ${
-                llmEnabled ? "cursor-pointer" : "opacity-50"
-              }`}
-            >
-              <input
-                type="checkbox"
-                checked={autoAi}
-                disabled={!llmEnabled}
-                onChange={(e) => setAutoAi(e.target.checked)}
-                className="rounded border-slate-300"
-              />
-              AI Assess New Finds
-            </label>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            <button
-              onClick={() => handleRun(false)}
-              disabled={scanStatus.is_running}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-blue-700 disabled:opacity-50"
-            >
-              {scanStatus.is_running ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-3.5 w-3.5 fill-current" />}
-              {dryRun ? "Run Dry-Run" : "Run Scan"}
-            </button>
-            <button
-              onClick={() => handleRun(true)}
-              disabled={scanStatus.is_running}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-            >
-              <EyeOff className="h-3.5 w-3.5 text-slate-500" />
-              Mark Live as Seen
-            </button>
-          </div>
+          <button
+            onClick={handleRun}
+            disabled={scanStatus.is_running}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-blue-700 disabled:opacity-50"
+          >
+            {scanStatus.is_running ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Play className="h-3.5 w-3.5 fill-current" />
+            )}
+            Run Scan
+          </button>
 
           {/* Seen Keys summary */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
@@ -293,11 +253,6 @@ export function ScansPage({ scanStatus, llmEnabled, refreshKey, onScanStarted }:
                       <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 uppercase">
                         {run.trigger}
                       </span>
-                      {run.summary?.mark_seen_only && (
-                        <span className="rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
-                          baseline init
-                        </span>
-                      )}
                     </div>
                     <div className="flex items-center gap-4 text-xs text-slate-600 tabular-nums">
                       <span>Scanned: <strong>{run.total_scanned}</strong></span>
@@ -317,7 +272,6 @@ export function ScansPage({ scanStatus, llmEnabled, refreshKey, onScanStarted }:
                             {run.summary.flagged_job_items.map((f, idx) => (
                               <div key={idx} className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-1.5 border border-slate-200/70">
                                 <div className="flex items-center gap-2 min-w-0">
-                                  <PriorityBadge priority={f.priority} />
                                   <span className="font-semibold text-slate-900">{f.company}:</span>
                                   <span className="truncate text-slate-700">{f.role}</span>
                                   <span className="text-slate-400">({f.location})</span>

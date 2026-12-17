@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+from calendar import monthrange
+from datetime import date
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
+
+from app.job_locations import JobLocation, parse_job_locations
 
 
 # ------------------------------------------------------------------ Common types
 PriorityType = Literal["A", "B", "C"]
 JobBucket = Literal["tracked", "new_find", "archived"]
-AtsType = Literal["greenhouse", "lever", "ashby", "smartrecruiters"]
+AtsType = Literal["greenhouse", "lever", "ashby", "smartrecruiters", "personio"]
 
 
 # ------------------------------------------------------------------ Jobs
@@ -70,6 +74,11 @@ class JobOut(JobBase):
     created_at: str
     updated_at: str
 
+    @computed_field
+    @property
+    def locations(self) -> tuple[JobLocation, ...]:
+        return parse_job_locations(self.location)
+
 
 class JobPromoteRequest(BaseModel):
     region: str | None = None
@@ -116,6 +125,10 @@ class WatchlistBase(BaseModel):
     location: str = ""
     track: str = ""
     expected_open: str = ""
+    confirmed_open_date: date | None = None
+    previous_open_date: date | None = None
+    previous_open_source: str = ""
+    closes_date: str = ""
     why_watch: str = ""
     eligibility_notes: str = ""
     link: str = ""
@@ -134,6 +147,10 @@ class WatchlistUpdate(BaseModel):
     location: str | None = None
     track: str | None = None
     expected_open: str | None = None
+    confirmed_open_date: date | None = None
+    previous_open_date: date | None = None
+    previous_open_source: str | None = None
+    closes_date: str | None = None
     why_watch: str | None = None
     eligibility_notes: str | None = None
     link: str | None = None
@@ -141,10 +158,32 @@ class WatchlistUpdate(BaseModel):
     notes: str | None = None
 
 
+class WatchlistOpening(BaseModel):
+    date: date
+    kind: Literal["confirmed", "estimated"]
+    source: str = ""
+
+
 class WatchlistOut(WatchlistBase):
     id: int
     created_at: str
     updated_at: str
+
+    @computed_field
+    @property
+    def opening(self) -> WatchlistOpening | None:
+        if self.confirmed_open_date:
+            return WatchlistOpening(date=self.confirmed_open_date, kind="confirmed")
+        previous = self.previous_open_date
+        today = date.today()
+        if previous is None or previous >= today:
+            return None
+        next_year = previous.year + 1
+        last_day = monthrange(next_year, previous.month)[1]
+        estimate = previous.replace(year=next_year, day=min(previous.day, last_day))
+        if estimate < today:
+            return None
+        return WatchlistOpening(date=estimate, kind="estimated", source=self.previous_open_source)
 
 
 class WatchlistPromoteRequest(BaseModel):
@@ -154,11 +193,14 @@ class WatchlistPromoteRequest(BaseModel):
 
 
 # ------------------------------------------------------------------ Companies
-class CompanyBase(BaseModel):
-    name: str = Field(min_length=1)
+class EmployerBoard(BaseModel):
     ats: AtsType
     token: str = Field(min_length=1)
     sector: str = "Product / tech"
+
+
+class CompanyBase(EmployerBoard):
+    name: str = Field(min_length=1)
     enabled: bool = True
 
 
@@ -167,6 +209,7 @@ class CompanyCreate(CompanyBase):
 
 
 class CompanyUpdate(BaseModel):
+    targeted: bool | None = None
     name: str | None = None
     ats: AtsType | None = None
     token: str | None = None
@@ -175,12 +218,24 @@ class CompanyUpdate(BaseModel):
 
 
 class CompanyOut(CompanyBase):
+    targeted: bool = False
     id: int
     last_scanned_at: str | None = None
     last_job_count: int | None = None
     last_error: str | None = None
     created_at: str
     updated_at: str
+
+
+class EmployerPreference(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    preference: Literal["favourite", "avoid"]
+
+
+class EmployerPreferenceUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    preference: Literal["favourite", "avoid"] | None
+    board: EmployerBoard | None = None
 
 
 # ------------------------------------------------------------------ Settings & Profile
@@ -196,11 +251,14 @@ class RegionRule(BaseModel):
     remote_global: bool = False
 
 
-class SearchProfile(BaseModel):
-    candidate_name: str = ""
+class CandidateProfile(BaseModel):
     candidate_summary: str = ""
     candidate_skills: list[str] = Field(default_factory=list)
     target_roles: list[str] = Field(default_factory=list)
+
+
+class SearchRules(BaseModel):
+    restrict_locations: bool = False
     regions: list[RegionRule] = Field(default_factory=list)
     role_include_keywords: list[str] = Field(default_factory=list)
     role_exclude_keywords: list[str] = Field(default_factory=list)
@@ -213,6 +271,10 @@ class SearchProfile(BaseModel):
     exclude_later_grad_programs: bool = True
     top_sectors: list[str] = Field(default_factory=list)
     excluded_employers: list[str] = Field(default_factory=list)
+
+
+class SearchProfile(CandidateProfile, SearchRules):
+    candidate_name: str = ""
 
 
 class LlmConfig(BaseModel):
@@ -247,6 +309,7 @@ class AllSettings(BaseModel):
 
 # ------------------------------------------------------------------ Scans
 class ScanTriggerRequest(BaseModel):
+    title_query: str = Field(default="", max_length=160)
     include_jobs: bool = True
     include_phd: bool = False
     dry_run: bool = False

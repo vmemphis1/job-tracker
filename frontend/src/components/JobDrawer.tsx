@@ -12,18 +12,17 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { JOB_STATUSES, LISTING_STATUSES, type Job, type Priority } from "../types";
-import { PriorityBadge, formatShortDate } from "./Badge";
+import { formatShortDate } from "./Badge";
 
 interface Props {
   job: Job | null;
-  regions: string[];
   llmEnabled: boolean;
   onClose: () => void;
   onUpdated: (job: Job) => void;
   onDeleted: (id: number) => void;
 }
 
-export function JobDrawer({ job, regions, llmEnabled, onClose, onUpdated, onDeleted }: Props) {
+export function JobDrawer({ job, llmEnabled, onClose, onUpdated, onDeleted }: Props) {
   const [form, setForm] = useState<Partial<Job>>({});
   const [saving, setSaving] = useState(false);
   const [assessing, setAssessing] = useState(false);
@@ -63,18 +62,14 @@ export function JobDrawer({ job, regions, llmEnabled, onClose, onUpdated, onDele
         company: form.company,
         role: form.role,
         location: form.location,
-        region: form.region,
         track: form.track,
         level: form.level,
-        why_fits: form.why_fits,
-        watch_outs: form.watch_outs,
         pay: form.pay,
         posted_date: form.posted_date || null,
         closes_date: form.closes_date || null,
         source: form.source,
         link: form.link,
         status: form.status,
-        notes: form.notes,
       });
       onUpdated(updated);
     } catch (err) {
@@ -89,7 +84,6 @@ export function JobDrawer({ job, regions, llmEnabled, onClose, onUpdated, onDele
     setError(null);
     try {
       const updated = await api.promoteJob(job.id, {
-        region: form.region || job.region,
         track: form.track || job.track,
         status: "Applied",
         priority: form.priority as Priority,
@@ -125,7 +119,6 @@ export function JobDrawer({ job, regions, llmEnabled, onClose, onUpdated, onDele
     onClose();
   };
 
-  const allRegions = Array.from(new Set([...regions, ...(form.region ? [form.region] : [])])).filter(Boolean);
   const currentStatus = form.status || "Not started";
   const isListingStatus = (LISTING_STATUSES as readonly string[]).includes(currentStatus);
   const drawerLabel =
@@ -147,7 +140,7 @@ export function JobDrawer({ job, regions, llmEnabled, onClose, onUpdated, onDele
         <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-6 py-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <PriorityBadge priority={form.priority || job.priority} />
+
               <span className="text-xs font-medium uppercase tracking-wide text-slate-500">
                 {drawerLabel}
               </span>
@@ -196,15 +189,21 @@ export function JobDrawer({ job, regions, llmEnabled, onClose, onUpdated, onDele
                 Mark Applied
               </button>
             )}
-            <button
-              onClick={handleAiAssess}
-              disabled={assessing || !llmEnabled}
-              title={llmEnabled ? "Generate tailored fit & watch-out summary" : "Configure an LLM provider in Settings to enable"}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {assessing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-              {llmEnabled ? "AI Assess Fit" : "AI Assess (configure in Settings)"}
-            </button>
+            {llmEnabled && (
+              <button
+                onClick={handleAiAssess}
+                disabled={assessing}
+                title="Generate tailored fit & watch-out summary"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {assessing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                AI Assess Fit
+              </button>
+            )}
             <div className="ml-auto flex items-center gap-3 text-xs text-slate-500">
               {job.found_date && (
                 <span className="inline-flex items-center gap-1">
@@ -218,7 +217,7 @@ export function JobDrawer({ job, regions, llmEnabled, onClose, onUpdated, onDele
           </div>
 
           {/* Core pipeline fields */}
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-2">
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">Status</label>
               <select
@@ -230,80 +229,6 @@ export function JobDrawer({ job, regions, llmEnabled, onClose, onUpdated, onDele
                   <option key={s} value={s}>{s}</option>
                 ))}
               </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Priority</label>
-              <select
-                value={form.priority || "B"}
-                onChange={(e) => setField("priority", e.target.value as Priority)}
-                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
-              >
-                <option value="A">A — High</option>
-                <option value="B">B — Medium</option>
-                <option value="C">C — Low / Backup</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Fit (1–5)</label>
-              <select
-                value={form.fit ?? ""}
-                onChange={(e) => setField("fit", e.target.value ? Number(e.target.value) : null)}
-                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
-              >
-                <option value="">Unrated</option>
-                {[5, 4, 3, 2, 1].map((n) => (
-                  <option key={n} value={n}>{n} / 5</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Region</label>
-              <select
-                value={form.region || ""}
-                onChange={(e) => setField("region", e.target.value)}
-                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
-              >
-                <option value="">Unassigned</option>
-                {allRegions.map((r) => (
-                  <option key={r} value={r}>{r}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          {/* Notes (prominent) */}
-          <div>
-            <label className="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
-              Personal Notes & Application Progress
-            </label>
-            <textarea
-              rows={4}
-              value={form.notes || ""}
-              onChange={(e) => setField("notes", e.target.value)}
-              placeholder="Interview dates, OA links, referral contacts, recruiter emails, follow-ups..."
-              className="w-full rounded-xl border border-amber-200/80 bg-amber-50/40 px-3.5 py-2.5 text-sm text-slate-800 placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none"
-            />
-          </div>
-
-          {/* Why it fits / Watch-outs */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Why it fits</label>
-              <textarea
-                rows={4}
-                value={form.why_fits || ""}
-                onChange={(e) => setField("why_fits", e.target.value)}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-800 focus:border-blue-500 focus:outline-none"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Watch-outs / requirements</label>
-              <textarea
-                rows={4}
-                value={form.watch_outs || ""}
-                onChange={(e) => setField("watch_outs", e.target.value)}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-800 focus:border-blue-500 focus:outline-none"
-              />
             </div>
           </div>
 

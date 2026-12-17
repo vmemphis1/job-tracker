@@ -6,15 +6,28 @@ from app.database import (
     db_session,
     get_all_settings,
     load_llm_config,
+    load_setting,
     public_llm_config,
     save_llm_config,
     save_setting,
+    utc_now_iso,
 )
-from app.schemas import AllSettings, LlmConfig, ScheduleConfig, SearchProfile
+from app.schemas import AllSettings, CandidateProfile, LlmConfig, ScheduleConfig, SearchProfile, SearchRules
 from app.seed_data import default_search_profile
 from app.services.llm_service import test_llm_connection
+from app.services.lifecycle import AVAILABLE
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
+
+
+@router.post("/listings/reset")
+def reset_listings() -> dict[str, int]:
+    with db_session() as conn:
+        cursor = conn.execute(
+            f"UPDATE jobs SET bucket='new_find', updated_at=? WHERE {AVAILABLE}",
+            (utc_now_iso(),),
+        )
+        return {"moved": cursor.rowcount}
 
 
 @router.get("", response_model=AllSettings)
@@ -37,6 +50,33 @@ def reset_search_profile() -> SearchProfile:
     with db_session() as conn:
         save_setting(conn, "search_profile", fresh.model_dump())
     return fresh
+
+
+def save_profile_section(section: CandidateProfile | SearchRules) -> None:
+    with db_session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        stored = load_setting(conn, "search_profile")
+        current = SearchProfile.model_validate(stored) if stored else default_search_profile()
+        save_setting(conn, "search_profile", {**current.model_dump(), **section.model_dump()})
+
+
+@router.put("/candidate-profile", response_model=CandidateProfile)
+def update_candidate_profile(profile: CandidateProfile) -> CandidateProfile:
+    save_profile_section(profile)
+    return profile
+
+
+@router.put("/search-rules", response_model=SearchRules)
+def update_search_rules(rules: SearchRules) -> SearchRules:
+    save_profile_section(rules)
+    return rules
+
+
+@router.post("/search-rules/reset", response_model=SearchRules)
+def reset_search_rules() -> SearchRules:
+    rules = SearchRules.model_validate(default_search_profile().model_dump())
+    save_profile_section(rules)
+    return rules
 
 
 @router.put("/llm", response_model=LlmConfig)

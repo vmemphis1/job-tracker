@@ -6,9 +6,9 @@ import threading
 from datetime import datetime
 from typing import Any
 
-from app.database import db_session, get_all_settings, local_today_iso, utc_now_iso
+from app.database import db_session, get_all_settings, local_today_iso, scan_companies, utc_now_iso
 from app.schemas import ScanTriggerRequest
-from app.services.lifecycle import sync_job_lifecycle
+from app.services.lifecycle import NEW_FINDS, archive_withdrawn, sync_job_lifecycle
 from app.services.llm_service import assess_job_with_llm
 from app.services.scanner import scan_job_boards
 
@@ -90,10 +90,15 @@ class ScanManager:
         try:
             with db_session() as conn:
                 settings = get_all_settings(conn)
-                companies = [dict(r) for r in conn.execute("SELECT * FROM companies WHERE enabled = 1").fetchall()]
+                companies = scan_companies(conn)
                 known_job_keys = {r["key"] for r in conn.execute("SELECT key FROM seen_keys WHERE kind='job'").fetchall()}
                 known_job_keys |= {
                     r["dedupe_key"] for r in conn.execute("SELECT dedupe_key FROM jobs WHERE dedupe_key IS NOT NULL").fetchall()
+                }
+                review_keys = {
+                    r["dedupe_key"] for r in conn.execute(
+                        f"SELECT dedupe_key FROM jobs WHERE {NEW_FINDS} AND dedupe_key IS NOT NULL"
+                    )
                 }
 
             # ---- Job boards scan
@@ -105,6 +110,8 @@ class ScanManager:
                     profile=settings.search_profile,
                     known_keys=known_job_keys,
                     mark_seen_only=req.mark_seen_only,
+                    title_query=req.title_query,
+                    review_keys=review_keys,
                 )
                 total_scanned += job_result["total_matched"]
                 new_seen += job_result["new_count"]
@@ -153,27 +160,35 @@ class ScanManager:
                 today = local_today_iso()
                 with db_session() as conn:
                     if job_result:
+                        if not req.mark_seen_only:
+                            archive_withdrawn(conn, job_result["live_boards"], now)
                         for stat in job_result["company_stats"]:
                             conn.execute(
                                 "UPDATE companies SET last_scanned_at=?, last_job_count=?, last_error=?, updated_at=? WHERE id=?",
                                 (now, stat["count"], stat["error"], now, stat["id"]),
                             )
-                        for key in job_result["all_keys"]:
-                            conn.execute(
+                        if req.mark_seen_only:
+                            conn.executemany(
                                 "INSERT OR IGNORE INTO seen_keys (kind, key, first_seen_date) VALUES ('job', ?, ?)",
-                                (key, today),
+                                ((key, today) for key in job_result["all_keys"]),
                             )
+                        enabled = {company["id"]: company["targeted"] for company in scan_companies(conn)}
                         for item in job_result["flagged"]:
+                            if item["company_id"] not in enabled:
+                                continue
+                            bucket = "tracked" if enabled[item["company_id"]] else "new_find"
                             conn.execute(
                                 """
-                                INSERT OR IGNORE INTO jobs (
+                                INSERT INTO jobs (
                                     bucket, dedupe_key, priority, fit, company, role, location, region, track,
                                     level, why_fits, watch_outs, pay, posted_date, closes_date, found_date,
                                     source, link, status, notes, years_required, description, created_at, updated_at
                                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(dedupe_key) DO UPDATE SET bucket='tracked', updated_at=excluded.updated_at
+                                WHERE jobs.bucket='new_find' AND jobs.status='Not started' AND excluded.bucket='tracked'
                                 """,
                                 (
-                                    item["bucket"], item["dedupe_key"], item["priority"], item["fit"],
+                                    bucket, item["dedupe_key"], item["priority"], item["fit"],
                                     item["company"], item["role"], item["location"], item["region"],
                                     item["track"], item["level"], item["why_fits"], item["watch_outs"],
                                     item["pay"], item["posted_date"], item["closes_date"], item["found_date"],

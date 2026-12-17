@@ -5,8 +5,8 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
-from app.database import db_session, utc_now_iso
-from app.schemas import CompanyCreate, CompanyOut, CompanyUpdate
+from app.database import db_session, employer_key, utc_now_iso
+from app.schemas import CompanyCreate, CompanyOut, CompanyUpdate, EmployerPreference, EmployerPreferenceUpdate
 from app.services.scanner import test_company_board
 
 router = APIRouter(prefix="/api/companies", tags=["companies"])
@@ -16,6 +16,54 @@ def _row_to_company(row: sqlite3.Row) -> CompanyOut:
     d = dict(row)
     d["enabled"] = bool(d["enabled"])
     return CompanyOut(**d)
+
+
+@router.get("/preferences", response_model=list[EmployerPreference])
+def list_preferences() -> list[EmployerPreference]:
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT name, preference FROM employer_preferences ORDER BY name_key"
+        ).fetchall()
+    return [EmployerPreference(**dict(row)) for row in rows]
+
+
+@router.put("/preferences", status_code=204)
+def update_preference(payload: EmployerPreferenceUpdate) -> None:
+    name = " ".join(payload.name.split())
+    key = employer_key(name)
+    if not key:
+        raise HTTPException(status_code=422, detail="Enter an employer name.")
+    now = utc_now_iso()
+    with db_session() as conn:
+        # The board and preference change together, including when two requests overlap.
+        conn.execute("BEGIN IMMEDIATE")
+        if payload.board:
+            board = payload.board
+            token = board.token.strip()
+            if not token or payload.preference != "favourite":
+                raise HTTPException(status_code=422, detail="Enter a board token for the favourite employer.")
+            existing = conn.execute(
+                "SELECT name FROM companies WHERE ats=? AND token=?", (board.ats, token)
+            ).fetchone()
+            if existing and employer_key(existing["name"]) != key:
+                raise HTTPException(status_code=409, detail="This job board belongs to another employer.")
+            conn.execute(
+                """INSERT OR IGNORE INTO companies (name, ats, token, sector, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (name, board.ats, token, board.sector.strip(), now, now),
+            )
+        if payload.preference:
+            conn.execute(
+                """INSERT INTO employer_preferences (name_key, name, preference) VALUES (?, ?, ?)
+                   ON CONFLICT(name_key) DO UPDATE SET name=excluded.name, preference=excluded.preference""",
+                (key, name, payload.preference),
+            )
+        else:
+            conn.execute("DELETE FROM employer_preferences WHERE name_key=?", (key,))
+        conn.execute(
+            "UPDATE companies SET enabled=?, targeted=?, updated_at=? WHERE employer_key(name)=?",
+            (int(payload.preference != "avoid"), int(payload.preference == "favourite"), now, key),
+        )
 
 
 @router.get("", response_model=list[CompanyOut])

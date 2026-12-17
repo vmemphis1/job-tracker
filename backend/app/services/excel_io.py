@@ -174,7 +174,11 @@ def import_workbook_bytes(
             c_prog = _find_col(col_map, "program / role", "program", "role")
             c_loc = _find_col(col_map, "location")
             c_track = _find_col(col_map, "track")
-            c_exp = _find_col(col_map, "expected to open", "expected")
+            c_deadline = _find_col(col_map, "closing date")
+            c_exp = _find_col(col_map, "imported opening note", "expected to open", "expected")
+            c_confirmed = _find_col(col_map, "confirmed opening date")
+            c_previous = _find_col(col_map, "previous round opening date")
+            c_open_source = _find_col(col_map, "previous round source")
             c_why = _find_col(col_map, "why watch", "why")
             c_elig = _find_col(col_map, "eligibility", "watch")
             c_link = _find_col(col_map, "link")
@@ -192,7 +196,7 @@ def import_workbook_bytes(
                     program = company
                 url, _ = _cell_url(ws, r, c_link)
                 existing = conn.execute(
-                    "SELECT id FROM watchlist_items WHERE lower(company) = lower(?) AND lower(program) = lower(?)",
+                    "SELECT * FROM watchlist_items WHERE lower(company) = lower(?) AND lower(program) = lower(?)",
                     (company, program),
                 ).fetchone()
                 if existing and not overwrite_existing:
@@ -205,6 +209,10 @@ def import_workbook_bytes(
                     _clean_str(ws.cell(r, c_loc).value) if c_loc else "",
                     _clean_str(ws.cell(r, c_track).value) if c_track else "",
                     _clean_str(ws.cell(r, c_exp).value) if c_exp else "",
+                    (_to_iso_date(ws.cell(r, c_deadline).value) or "") if c_deadline else "",
+                    _to_iso_date(ws.cell(r, c_confirmed).value) if c_confirmed else existing["confirmed_open_date"] if existing else None,
+                    _to_iso_date(ws.cell(r, c_previous).value) if c_previous else existing["previous_open_date"] if existing else None,
+                    _clean_str(ws.cell(r, c_open_source).value) if c_open_source else existing["previous_open_source"] if existing else "",
                     _clean_str(ws.cell(r, c_why).value) if c_why else "",
                     _clean_str(ws.cell(r, c_elig).value) if c_elig else "",
                     url,
@@ -215,7 +223,8 @@ def import_workbook_bytes(
                     conn.execute(
                         """
                         UPDATE watchlist_items
-                        SET priority=?, company=?, program=?, location=?, track=?, expected_open=?,
+                        SET priority=?, company=?, program=?, location=?, track=?, expected_open=?, closes_date=?,
+                            confirmed_open_date=?, previous_open_date=?, previous_open_source=?,
                             why_watch=?, eligibility_notes=?, link=?, status=?, notes=?, updated_at=?
                         WHERE id=?
                         """,
@@ -225,9 +234,10 @@ def import_workbook_bytes(
                     conn.execute(
                         """
                         INSERT INTO watchlist_items (
-                            priority, company, program, location, track, expected_open,
+                            priority, company, program, location, track, expected_open, closes_date,
+                            confirmed_open_date, previous_open_date, previous_open_source,
                             why_watch, eligibility_notes, link, status, notes, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (*vals, now, now),
                     )
@@ -290,7 +300,7 @@ def import_workbook_bytes(
                     existing = conn.execute("SELECT id, region, bucket FROM jobs WHERE dedupe_key = ?", (dedupe_key,)).fetchone()
             else:
                 existing = conn.execute(
-                    "SELECT id FROM jobs WHERE lower(company) = lower(?) AND lower(role) = lower(?) AND lower(region) = lower(?)",
+                    "SELECT id, bucket FROM jobs WHERE lower(company) = lower(?) AND lower(role) = lower(?) AND lower(region) = lower(?)",
                     (company, role, region),
                 ).fetchone()
 
@@ -304,6 +314,8 @@ def import_workbook_bytes(
                     stats["seen_keys_added"] += cur.rowcount
                 continue
 
+            if status == "Not started":
+                bucket = existing["bucket"] if existing else "new_find"
             applied_at = now if status in ("Applied", "Online assessment", "Interviewing", "Offer") else None
             vals = (
                 bucket,
@@ -483,17 +495,19 @@ def export_workbook_bytes(conn: sqlite3.Connection) -> bytes:
     ws_w = wb.create_sheet(title="Watchlist")
     w_headers = [
         "Priority", "Company / employer", "Program / role", "Location", "Track",
-        "Expected to open", "Why watch it", "Eligibility / notes", "Link",
-        "Status (you edit)", "Notes (you edit)",
+        "Imported opening note", "Why watch it", "Eligibility / notes", "Link",
+        "Status (you edit)", "Notes (you edit)", "Closing date", "Confirmed opening date",
+        "Previous round opening date", "Previous round source",
     ]
-    w_widths = [10, 26, 36, 22, 18, 20, 40, 36, 14, 16, 30]
+    w_widths = [10, 26, 36, 22, 18, 24, 40, 36, 14, 16, 30, 18, 23, 27, 42]
     w_rows = conn.execute("SELECT * FROM watchlist_items ORDER BY priority ASC, company ASC").fetchall()
     _style_sheet(ws_w, "Watchlist: upcoming programs and intakes", f"{len(w_rows)} programs", w_headers, w_widths)
     for idx, w in enumerate(w_rows, 5):
         vals = [
             w["priority"], w["company"], w["program"], w["location"], w["track"],
             w["expected_open"], w["why_watch"], w["eligibility_notes"],
-            "Open page" if w["link"] else "", w["status"], w["notes"],
+            "Open page" if w["link"] else "", w["status"], w["notes"], w["closes_date"],
+            w["confirmed_open_date"], w["previous_open_date"], w["previous_open_source"],
         ]
         for c_i, v in enumerate(vals, 1):
             cell = ws_w.cell(row=idx, column=c_i, value=v)
@@ -507,7 +521,7 @@ def export_workbook_bytes(conn: sqlite3.Connection) -> bytes:
             lc.font = LINK_FONT
         ws_w.cell(row=idx, column=10).fill = EDIT_FILL
         ws_w.cell(row=idx, column=11).fill = EDIT_FILL
-    ws_w.auto_filter.ref = f"A4:K{max(len(w_rows) + 4, 5)}"
+    ws_w.auto_filter.ref = f"A4:O{max(len(w_rows) + 4, 5)}"
 
     # New Finds sheet
     ws_nf = wb.create_sheet(title="New Finds")

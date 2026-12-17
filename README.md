@@ -2,7 +2,7 @@
 
 **A local-first workspace for automated job discovery, daily triage, and application tracking.**
 
-Job Tracker replaces brittle job-search spreadsheets and manual career-page checking with a single fast web app running entirely on your machine. It polls **130+ public employer ATS boards** (Greenhouse, Lever, Ashby, and SmartRecruiters) against your own regions, role keywords, and experience thresholds, surfaces newly matched openings each day, automatically cleans up expired unapplied listings, and lets you manage active applications across Table and Kanban Pipeline views—with full SQLite persistence and `.xlsx` Excel import/export.
+Job Tracker replaces brittle job-search spreadsheets and manual career-page checking with a single fast web app running entirely on your machine. It polls **130+ public employer ATS boards** (Greenhouse, Lever, Ashby, and SmartRecruiters) against your own regions, role keywords, and experience thresholds, surfaces newly matched openings each day, automatically cleans up expired unapplied listings, and lets you track your applications. It stores your data in SQLite and supports `.xlsx` Excel import and export.
 
 > **100% local & private** — no accounts, no cloud database, no tracking. Everything lives in `data/job_tracker.db` on your disk.
 
@@ -15,8 +15,8 @@ Job Tracker replaces brittle job-search spreadsheets and manual career-page chec
 Most job trackers are passive CRUD tables—you still have to find roles manually, copy links into a spreadsheet, remember which postings you already checked, and prune expired ads by hand. Job Tracker automates the discovery loop and keeps active applications separate from open listings:
 
 1. **Automated ATS Discovery (`New Finds`)**: Scans your curated list of Greenhouse, Lever, Ashby, and SmartRecruiters boards on demand or on a recurring local schedule. Postings are filtered by region, title keywords, seniority, experience asks (`N+ years`), and employer exclusions, then deduplicated against `seen_keys` so you never review the same posting twice.
-2. **Automatic Lifecycle & Hygiene (`Job Listings`)**: Anything left unacted in **New Finds** rolls automatically into **Job Listings** the following day so your inbox stays focused on today's discoveries. Once an unapplied listing's closing date passes, it is automatically pruned (while preserving its dedupe key so future scans won't re-add it).
-3. **Active Pipeline (`Applications`)**: Marking a listing as **Applied** (or setting any active status such as `Shortlisted`, `In progress`, `Online assessment`, `Interviewing`, or `Offer`) moves it into **Applications**, with regional tabs, inline status updates, bulk actions, personal notes, and rejected applications hidden by default.
+2. Scans check the registered job boards and skip employers marked **Avoid**. Matches from favourites go straight to **Job Listings**. Other finds stay in **New Finds** until you choose **Add to Listings**. **Settings → Job Listings** can move open listings back to the review queue.
+3. Marking a listing as **Applied** or setting an active status such as **Shortlisted** moves it into **Applications**, where you can update stages and apply bulk actions. Rejected applications are hidden by default.
 4. **Future Intakes (`Watchlist`)**: Track upcoming graduate cohorts, internships, or EOI portals before they open, then promote them into **Job Listings** in one click when applications go live.
 
 ---
@@ -25,11 +25,9 @@ Most job trackers are passive CRUD tables—you still have to find roles manuall
 
 ### Active Applications & Slide-Over Inspector
 
-Switch seamlessly between a dense **Table** view and a visual **Pipeline** Kanban board (`In Progress`, `Applied & OA`, `Interviewing`, `Offer`, plus an optional `Show rejected` toggle). Filter by region, status, priority (`A`/`B`/`C`), or free-text search.
+Filter the Applications table by location, stage, or search term. Select **Rejected** in the stage filter to view rejected applications.
 
-![Applications Pipeline Kanban View](docs/screenshots/applications-pipeline.png)
-
-Click any role to open the slide-over **Job Inspector** to edit interview notes, fit rating (`1–5`), closing dates, compensation, *"Why it fits"* / *"Watch-outs"*, inspect the cached job description, or run an optional **AI Fit Assessment**.
+Click a role to open the **Job Inspector**, edit details such as its closing date or pay, read the saved job description, or run an optional AI fit assessment.
 
 ![Applications Table and Slide-Over Job Inspector](docs/screenshots/applications-drawer.png)
 
@@ -45,7 +43,7 @@ Click any role to open the slide-over **Job Inspector** to edit interview notes,
 
 ### Automated Scans, Scheduling & Configurable Matching Rules
 
-Run full live scans, **Dry Run** previews, or **Mark Live as Seen** baseline initializations from the **Scans** page. Configure an automatic background schedule (for example, Mondays and Thursdays at 08:00) and inspect detailed run logs with flagged roles and per-employer error reporting.
+Use **Run Scan** on the **Scans** page to check employer boards. You can also set an automatic schedule and inspect past runs for matches and employer errors.
 
 ![Scans and Automatic Schedule](docs/screenshots/scans.png)
 
@@ -64,6 +62,7 @@ Every filter in the scanner is editable in **Settings**—no code changes requir
 
 - **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/)
 - **Node.js 20+** and `npm`
+- Install Poppler with `brew install poppler` on macOS for three-way PDF resume checks. PyMuPDF and pdfplumber install with the backend. The comparison ignores whitespace differences and normalizes Unicode before comparing reading order.
 
 ### 1. First-Time Dependency Setup
 
@@ -97,9 +96,9 @@ Frontend runs at **http://localhost:5173** and proxies `/api` requests to FastAP
 ## Importing Data & Excel Backups
 
 - **Excel Import (`.xlsx`)**: On first launch (or anytime from **Settings**), import an existing multi-tab job tracker workbook. Regional tabs, `New Finds`, and `Watchlist` sheets are detected dynamically by header name, preserving hyperlinks, statuses, notes, fit scores, dates, and deduplication keys without duplicating rows on re-import.
-- **Scanner History Import**: Upload an existing `seen_jobs.json` file (or click **Mark Live as Seen** on the **Scans** page) so your first automated scan only flags brand-new postings.
+- **Scanner History Import**: Upload an existing `seen_jobs.json` file so scans skip postings you’ve already seen.
 - **Excel Export (`.xlsx`)**: Download a clean, styled multi-tab Excel backup (including a `Summary` tab, per-region sheets, `Watchlist`, and `New Finds`) at any time.
-- **Bulk JSON Import**: Paste a JSON list of employers into **Employers** (`{"name", "ats", "token", "sector"}`) or hand-found roles into **Add Role → Bulk Paste JSON**.
+- **Bulk JSON Import**: Paste a JSON list of hand-found roles into **Add Role → Bulk Paste JSON**.
 
 ---
 

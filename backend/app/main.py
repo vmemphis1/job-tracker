@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import FRONTEND_DIST_DIR
 from app.database import init_db
-from app.routers import companies, dashboard, excel, jobs, scans, settings, watchlist
+from app.routers import companies, dashboard, excel, jobs, resume, scans, settings, watchlist
 from app.services.scheduler import scan_manager
 
 
@@ -71,6 +71,7 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost
 
 app.include_router(dashboard.router)
 app.include_router(jobs.router)
+app.include_router(resume.router)
 app.include_router(watchlist.router)
 app.include_router(companies.router)
 app.include_router(scans.router)

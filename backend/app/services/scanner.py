@@ -5,12 +5,14 @@ import html
 import re
 import time
 import urllib.parse
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 
 from app.database import local_today_iso
+from app.job_locations import parse_job_locations, with_country
 from app.schemas import RegionRule, SearchProfile
 
 UA_HEADERS = {"User-Agent": "Mozilla/5.0 (personal job tracker)"}
@@ -115,7 +117,8 @@ class DisallowedHostError(Exception):
 
 
 def _check_destination(request: httpx.Request) -> None:
-    if request.url.scheme != "https" or request.url.host not in ALLOWED_ATS_HOSTS:
+    personio = re.fullmatch(r"[a-z0-9-]+\.jobs\.personio\.de", request.url.host)
+    if request.url.scheme != "https" or not (personio or request.url.host in ALLOWED_ATS_HOSTS):
         raise DisallowedHostError(f"Refusing to contact {request.url.scheme}://{request.url.host}")
 
 
@@ -124,7 +127,7 @@ def seg(value: Any) -> str:
     return urllib.parse.quote(str(value), safe="")
 
 
-def fetch_json(url: str, timeout: float = 35.0) -> Any:
+def fetch_board(url: str, timeout: float = 35.0, *, xml: bool = False) -> Any:
     last_err: Exception | None = None
     for attempt in range(3):
         try:
@@ -137,7 +140,7 @@ def fetch_json(url: str, timeout: float = 35.0) -> Any:
             ) as client:
                 resp = client.get(url)
                 resp.raise_for_status()
-                return resp.json()
+                return ET.fromstring(resp.content) if xml else resp.json()
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code < 500:
                 raise
@@ -153,14 +156,15 @@ def fetch_json(url: str, timeout: float = 35.0) -> Any:
 
 # ------------------------------------------------------------------ ATS Fetchers
 def fetch_greenhouse(company: dict[str, Any]) -> list[dict[str, Any]]:
-    data = fetch_json(f"https://boards-api.greenhouse.io/v1/boards/{seg(company['token'])}/jobs")
+    data = fetch_board(f"https://boards-api.greenhouse.io/v1/boards/{seg(company['token'])}/jobs")
     out = []
-    for j in data.get("jobs", []):
+    for j in data["jobs"]:
         out.append({
             "id": str(j["id"]),
             "title": (j.get("title") or "").strip(),
             "location": (j.get("location") or {}).get("name", "") or "",
             "url": j.get("absolute_url") or "",
+            "closes": iso_date(j.get("close_date") or j.get("closes_at")),
             "posted": iso_date(j.get("first_published") or j.get("updated_at")),
             "team": "",
             "comp": "",
@@ -170,21 +174,20 @@ def fetch_greenhouse(company: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def fetch_lever(company: dict[str, Any]) -> list[dict[str, Any]]:
-    data = fetch_json(f"https://api.lever.co/v0/postings/{seg(company['token'])}?mode=json")
+    data = fetch_board(f"https://api.lever.co/v0/postings/{seg(company['token'])}?mode=json")
     out = []
     for j in data:
         cat = j.get("categories") or {}
-        locs = cat.get("allLocations") or [cat.get("location", "")]
-        loc_str = "; ".join([loc for loc in locs if loc])
-        if j.get("country"):
-            loc_str = f"{loc_str} ({j.get('country')})".strip()
+        primary = cat.get("location") or ""
+        others = [loc for loc in cat.get("allLocations") or [] if loc and loc != primary]
+        locations = [with_country(primary, j.get("country")), *others]
         desc = (j.get("descriptionPlain") or "") + " " + " ".join(
             strip_html(x.get("content", "")) for x in (j.get("lists") or [])
         )
         out.append({
             "id": str(j["id"]),
             "title": (j.get("text") or "").strip(),
-            "location": loc_str,
+            "location": "; ".join(filter(None, locations)),
             "url": j.get("hostedUrl") or "",
             "posted": iso_date(j.get("createdAt")),
             "team": cat.get("team") or "",
@@ -195,22 +198,21 @@ def fetch_lever(company: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def fetch_ashby(company: dict[str, Any]) -> list[dict[str, Any]]:
-    data = fetch_json(f"https://api.ashbyhq.com/posting-api/job-board/{seg(company['token'])}?includeCompensation=true")
+    data = fetch_board(f"https://api.ashbyhq.com/posting-api/job-board/{seg(company['token'])}?includeCompensation=true")
     out = []
-    for j in data.get("jobs", []):
+    for j in data["jobs"]:
         if j.get("isListed") is False:
             continue
-        locs = [j.get("location", "")] + [x.get("location", "") for x in (j.get("secondaryLocations") or [])]
-        addr = (j.get("address") or {}).get("postalAddress") or {}
-        country = addr.get("addressCountry", "")
+        locations = []
+        for place in [j, *(j.get("secondaryLocations") or [])]:
+            address = (place.get("address") or {}).get("postalAddress") or {}
+            name = place.get("location") or address.get("addressLocality") or ""
+            locations.append(with_country(name, address.get("addressCountry")))
         comp = (j.get("compensation") or {}).get("compensationTierSummary") or ""
-        loc_str = "; ".join([loc for loc in locs if loc])
-        if country:
-            loc_str = f"{loc_str} ({country})".strip()
         out.append({
             "id": str(j["id"]),
             "title": (j.get("title") or "").strip(),
-            "location": loc_str,
+            "location": "; ".join(dict.fromkeys(filter(None, locations))),
             "url": j.get("jobUrl") or "",
             "posted": iso_date(j.get("publishedAt")),
             "team": j.get("department") or j.get("team") or "",
@@ -224,10 +226,10 @@ def fetch_smartrecruiters(company: dict[str, Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     offset = 0
     while True:
-        data = fetch_json(
+        data = fetch_board(
             f"https://api.smartrecruiters.com/v1/companies/{seg(company['token'])}/postings?limit=100&offset={offset}"
         )
-        for j in data.get("content", []):
+        for j in data["content"]:
             loc = j.get("location") or {}
             loc_str = ", ".join(x for x in [loc.get("city"), loc.get("region"), loc.get("country")] if x)
             out.append({
@@ -240,13 +242,37 @@ def fetch_smartrecruiters(company: dict[str, Any]) -> list[dict[str, Any]]:
                 "comp": "",
                 "desc": None,
             })
-        offset += 100
-        if offset >= data.get("totalFound", 0) or offset > 2000:
+        offset += len(data["content"])
+        if offset >= data["totalFound"]:
             break
+        if not data["content"] or offset > 20000:
+            raise ValueError("Incomplete SmartRecruiters results")
     return out
 
 
+def fetch_personio(company: dict[str, Any]) -> list[dict[str, Any]]:
+    slug = company["token"].lower()
+    if not re.fullmatch(r"[a-z0-9-]+", slug):
+        raise ValueError("Enter the Personio company subdomain")
+    base = f"https://{slug}.jobs.personio.de"
+    root = fetch_board(f"{base}/xml?language=en", xml=True)
+    if root.tag != "workzag-jobs":
+        raise ValueError("Unexpected Personio response")
+    return [
+        {
+            "id": job.findtext("id"),
+            "title": job.findtext("name", ""),
+            "location": job.findtext("office", ""),
+            "url": f"{base}/job/{job.findtext('id')}?language=en",
+            "posted": iso_date(job.findtext("createdAt")),
+            "desc": " ".join(strip_html(v.text) for v in job.findall("./jobDescriptions/jobDescription/value")),
+        }
+        for job in root.findall("position")
+    ]
+
+
 FETCHERS = {
+    "personio": fetch_personio,
     "greenhouse": fetch_greenhouse,
     "lever": fetch_lever,
     "ashby": fetch_ashby,
@@ -254,6 +280,7 @@ FETCHERS = {
 }
 
 ATS_LABELS = {
+    "personio": "Personio",
     "greenhouse": "Greenhouse",
     "lever": "Lever",
     "ashby": "Ashby",
@@ -268,17 +295,17 @@ def fetch_description(company: dict[str, Any], job_id: str) -> str:
         if ats == "greenhouse":
             for host in ("boards-api.greenhouse.io", "boards-api.eu.greenhouse.io"):
                 try:
-                    data = fetch_json(f"https://{host}/v1/boards/{seg(token)}/jobs/{seg(job_id)}")
+                    data = fetch_board(f"https://{host}/v1/boards/{seg(token)}/jobs/{seg(job_id)}")
                     return strip_html(data.get("content", ""))
                 except Exception:  # noqa: BLE001
                     continue
             return ""
         if ats == "smartrecruiters":
-            data = fetch_json(f"https://api.smartrecruiters.com/v1/companies/{seg(token)}/postings/{seg(job_id)}")
+            data = fetch_board(f"https://api.smartrecruiters.com/v1/companies/{seg(token)}/postings/{seg(job_id)}")
             secs = (data.get("jobAd") or {}).get("sections") or {}
             return " ".join(strip_html((v or {}).get("text", "")) for v in secs.values()).strip()
         if ats == "lever":
-            data = fetch_json(f"https://api.lever.co/v0/postings/{seg(token)}/{seg(job_id)}")
+            data = fetch_board(f"https://api.lever.co/v0/postings/{seg(token)}/{seg(job_id)}")
             return (
                 (data.get("descriptionPlain") or "")
                 + " "
@@ -287,8 +314,8 @@ def fetch_description(company: dict[str, Any], job_id: str) -> str:
                 + (data.get("additionalPlain") or "")
             ).strip()
         if ats == "ashby":
-            data = fetch_json(f"https://api.ashbyhq.com/posting-api/job-board/{seg(token)}")
-            for j in data.get("jobs", []):
+            data = fetch_board(f"https://api.ashbyhq.com/posting-api/job-board/{seg(token)}")
+            for j in data["jobs"]:
                 if str(j.get("id")) == str(job_id):
                     return j.get("descriptionPlain") or ""
             return ""
@@ -311,28 +338,40 @@ def looks_like_internship(title: str, desc: str) -> bool:
     if re.search(r"\bintern(ship)?s?\b|co-?op\b", title, re.I):
         return True
     head = (desc or "")[:700]
-    return bool(re.search(r"\bas an intern\b|\binternship\b|summer (20\d\d )?program", head, re.I))
+    return bool(re.search(r"\bas an intern\b|this internship\b|summer (20\d\d )?program", head, re.I))
 
 
 def years_required(desc: str | None) -> int | None:
     if not desc:
         return None
     best: int | None = None
+    numbers = "zero one two three four five six seven eight nine ten".split()
+    desc = re.sub(
+        r"\b(" + "|".join(numbers) + r")\b(?=\s*\+?\s*years?)",
+        lambda match: str(numbers.index(match.group().lower())), desc, flags=re.I,
+    )
     for m in RE_YEARS.finditer(desc):
         tail = desc[m.end(): m.end() + 60]
         if re.match(r"^\s*ago\b", tail, re.I):
             continue
-        ctx = desc[max(0, m.start() - 80): m.end() + 80].lower()
-        if "experience" not in ctx and not RE_YEARS_AFTER.match(tail):
+        before = desc[max(0, m.start() - 50):m.start()]
+        if re.search(r"(preferred|desirable|bonus|optional|nice to have|up to|at most|less than|maximum|no more than)[\s:,-]*$", before, re.I):
+            continue
+        if re.search(r"\b(preferred|optional|desirable|a plus|not required|nice to have|bonus)\b", re.split(r"[.;\n]", tail)[0], re.I):
+            continue
+        if re.search(r"\b(?:degree|university|study|education|business|school|college)\b", tail[:30], re.I) and "experience" not in tail[:30].lower():
+            continue
+        if not RE_YEARS_AFTER.match(tail) and not re.search(r"experience.{0,16}$", before, re.I):
             continue
         n = int(m.group(1))
-        if 0 < n <= 20:
+        if 0 <= n <= 20:
             best = n if best is None else min(best, n)
     return best
 
 
 class CompiledProfile:
-    def __init__(self, profile: SearchProfile):
+    def __init__(self, profile: SearchProfile, title_query: str = ""):
+        self.title_terms = title_query.casefold().split()
         self.profile = profile
         self.region_matchers: list[tuple[RegionRule, re.Pattern[str] | None]] = [
             (r, compile_keywords(r.patterns) if not r.remote_global else None)
@@ -369,11 +408,17 @@ class CompiledProfile:
         title = job.get("title", "")
         region_rule = self.match_region(job.get("location", ""))
         if not region_rule:
-            return None
-        if self.re_include and not self.re_include.search(title):
-            return None
-        if self.re_exclude and self.re_exclude.search(title):
-            return None
+            if self.profile.restrict_locations and self.region_matchers:
+                return None
+            region_rule = RegionRule(id="other", name="", short_label="", max_years_open=2)
+        if self.title_terms:
+            if not all(term in title.casefold() for term in self.title_terms):
+                return None
+        else:
+            if self.re_include and not self.re_include.search(title):
+                return None
+            if self.re_exclude and self.re_exclude.search(title):
+                return None
         if self.profile.exclude_internships:
             if RE_STUDENT.search(title) and not re.search(r"(?<!under)graduate|new grad", title, re.I):
                 return None
@@ -405,17 +450,9 @@ class CompiledProfile:
         yrs = years_required(desc)
         early = item["level"] == "Early-career"
 
-        if early:
-            if yrs is not None and yrs > region_rule.max_years_early:
-                return None
-        else:
-            is_ai_eval_exception = sector.strip().lower() == "ai evaluation" and (yrs is None or yrs <= 2)
-            if region_rule.max_years_open >= 2:
-                if yrs is not None and yrs > region_rule.max_years_open:
-                    return None
-            else:
-                if not ((yrs is not None and yrs <= region_rule.max_years_open) or is_ai_eval_exception):
-                    return None
+        limit = region_rule.max_years_early if early else region_rule.max_years_open
+        if yrs is not None and yrs > limit:
+            return None
 
         is_top_sector = sector.strip().lower() in self.top_sectors
         score = (
@@ -464,7 +501,7 @@ def infer_track(title: str, sector: str = "") -> str:
         return "Product"
     if "security" in combined:
         return "Security"
-    return "SWE"
+    return "Software" if "software" in combined or "developer" in combined else "Other"
 
 
 def scan_job_boards(
@@ -473,9 +510,15 @@ def scan_job_boards(
     known_keys: set[str],
     workers: int = 16,
     mark_seen_only: bool = False,
+    title_query: str = "",
+    review_keys: set[str] | None = None,
 ) -> dict[str, Any]:
-    compiled = CompiledProfile(profile)
-    enabled_companies = [c for c in companies if c.get("enabled", True)]
+    compiled = CompiledProfile(profile, title_query)
+    enabled_companies = [
+        c for c in companies
+        if c.get("enabled", True) and not compiled.is_excluded_employer(c["name"])
+    ]
+    live_boards: dict[str, set[str]] = {}
     by_id = {c["id"]: c for c in enabled_companies}
 
     matched_results: list[dict[str, Any]] = []
@@ -499,6 +542,8 @@ def scan_job_boards(
                 company_stats.append({"id": company["id"], "count": None, "error": err[:240]})
                 continue
             company_stats.append({"id": company["id"], "count": len(postings), "error": None})
+            prefix = f"{company['ats']}:{company['token']}:"
+            live_boards[prefix] = {prefix + str(job["id"]) for job in postings}
             for job in postings:
                 cls = compiled.classify_job(job)
                 if not cls:
@@ -513,56 +558,61 @@ def scan_job_boards(
                     "sector": company.get("sector", ""),
                     "title": job["title"],
                     "location": job["location"],
-                    "region": cls["region_rule"].name,
-                    "region_short": cls["region_rule"].short_label,
                     "region_rule": cls["region_rule"],
                     "level": cls["level"],
                     "url": job["url"],
                     "posted": job["posted"],
+                    "closes": job.get("closes"),
                     "team": job.get("team", ""),
                     "comp": job.get("comp", ""),
                     "desc": job.get("desc"),
                 })
 
     new_postings = [r for r in matched_results if r["key"] not in known_keys]
+    review_keys = review_keys or set()
+    favourite_finds = [
+        r for r in matched_results
+        if r["key"] in review_keys and r["key"] in known_keys and by_id[r["company_id"]].get("targeted")
+    ]
+    candidates = [*new_postings, *favourite_finds]
     flagged: list[dict[str, Any]] = []
 
-    if not mark_seen_only and new_postings:
+    if not mark_seen_only and candidates:
         def evaluate(r: dict[str, Any]) -> tuple[dict[str, Any], str, dict[str, Any] | None]:
             desc = r.get("desc") or fetch_description(by_id[r["company_id"]], r["job_id"])
             verdict = compiled.assess_posting(r, desc)
             return r, desc or "", verdict
 
         with cf.ThreadPoolExecutor(max_workers=12) as ex:
-            evaluated = list(ex.map(evaluate, new_postings))
+            evaluated = list(ex.map(evaluate, candidates))
 
-        merged: dict[tuple[str, str], dict[str, Any]] = {}
+        merged: set[str] = set()
         today = local_today_iso()
         for r, desc, verdict in evaluated:
             if not verdict:
                 continue
-            dup = (r["company"].lower(), r["title"].strip().lower())
-            if dup in merged:
-                existing = merged[dup]
-                if r["location"] and r["location"] not in existing["location"]:
-                    existing["location"] = (existing["location"] + "; " + r["location"])[:240]
+            if r["key"] in merged:
                 continue
+            merged.add(r["key"])
+            locations = parse_job_locations(r["location"])
+            countries = {place.country for place in locations}
+            country = next(iter(countries)) if len(countries) == 1 else None
             item = {
-                "bucket": "new_find",
+                "company_id": r["company_id"],
                 "dedupe_key": r["key"],
                 "priority": verdict["priority"],
                 "fit": None,
                 "company": r["company"],
                 "role": r["title"],
                 "location": r["location"],
-                "region": r["region"],
+                "region": country or "",
                 "track": verdict["track"],
                 "level": r["level"],
                 "why_fits": verdict["why_fits"],
                 "watch_outs": verdict["watch_outs"],
                 "pay": r.get("comp") or "Not stated",
                 "posted_date": r.get("posted"),
-                "closes_date": None,
+                "closes_date": r["closes"],
                 "found_date": today,
                 "source": ATS_LABELS.get(r["ats"], "Job board"),
                 "link": r["url"],
@@ -571,10 +621,10 @@ def scan_job_boards(
                 "years_required": verdict["years_required"],
                 "description": desc[:6000],
             }
-            merged[dup] = item
             flagged.append(item)
 
     return {
+        "live_boards": live_boards,
         "total_matched": len(matched_results),
         "all_keys": [r["key"] for r in matched_results],
         "new_count": len(new_postings),

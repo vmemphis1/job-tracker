@@ -6,18 +6,6 @@ from app.schemas import LlmConfig, RegionRule, ScheduleConfig, SearchProfile
 def default_search_profile() -> SearchProfile:
     return SearchProfile(
         candidate_name="",
-        candidate_summary=(
-            "Early-career software / AI / data / quantitative candidate looking for graduate "
-            "and entry-level engineering, machine learning, research, and technical roles."
-        ),
-        candidate_skills=["Python", "TypeScript", "SQL", "PyTorch", "Software Engineering", "Data Science"],
-        target_roles=[
-            "Software Engineer",
-            "Machine Learning Engineer",
-            "AI Research Engineer",
-            "Quantitative Developer",
-            "Data Scientist",
-        ],
         regions=[
             RegionRule(
                 id="us",
@@ -80,32 +68,10 @@ def default_search_profile() -> SearchProfile:
             ),
         ],
         role_include_keywords=[
-            "software", "developer", "machine learning", r"\bML\b", r"\bAI\b", r"\bLLM",
-            "deep learning", "research engineer", "researcher", "research scientist",
-            "data scien", "data engineer", "quant", "forward deployed", "deployment strategist",
-            "technical staff", r"full[- ]?stack", r"back[- ]?end", r"front[- ]?end",
-            "platform", "infrastructure", r"\bevals?\b", "evaluation", "safety",
-            "product engineer", "applied scientist", "trader", "trading",
-            "security engineer", "systems engineer", "graduate", "new grad",
+            "graduate", "new grad", "junior", "entry level", "entry-level", "early career",
+            "trainee", "analyst", "associate", "apprentice", "internship program",
         ],
-        role_exclude_keywords=[
-            "recruit", "talent", "sales", "account executive", "account manager", "counsel",
-            "legal", "paralegal", "marketing", "designer", "people partner", r"\bHR\b",
-            "payroll", r"tax\b", "accountant", "executive assistant", "office manager",
-            "facilities", "technician", "mechanic", "machinist", "welder", "assembler",
-            "electrician", "nurse", "clinical", "customer success", "support specialist",
-            "business development", "communications", "writer", "editor", "procurement",
-            "buyer", "supply chain", "logistics", "warehouse", "chef", "cook",
-            "security officer", "guard", "hardware", "mechanical", "electrical", "fluid",
-            "fuel", "mass properties", "mechanisms", "optical", "manufacturing", "quality",
-            "support", "operations", "sourcer", r"\btest\b", r"\bRF\b", "antenna",
-            "propulsion", "structures", "thermal", r"\bGNC\b", "avionics", r"\bASIC\b",
-            "FPGA", "firmware", "design verification", "integration engineer", "space imaging",
-            "aircraft", "missiles?", "solutions engineer", "customer", "field engineer",
-            r"\bGRC\b", "health", "system safety", "flight", "tutor", "supervisor",
-            "annotat", "data collection", "civil", "structural", "chemical",
-            "process engineer", "construction",
-        ],
+        role_exclude_keywords=[],
         exclude_senior_titles=True,
         senior_keywords=[
             "senior", r"\bsr\.?\b", r"(?<!technical )\bstaff\b", "principal", r"\blead\b",
@@ -122,7 +88,7 @@ def default_search_profile() -> SearchProfile:
         early_weak_keywords=[r"\bassociate\b", "analyst"],
         exclude_internships=True,
         exclude_phd_required=True,
-        exclude_later_grad_programs=True,
+        exclude_later_grad_programs=False,
         top_sectors=["AI lab", "AI evaluation", "Trading / quant", "Defence tech", "Defence tech / data"],
         excluded_employers=[],
     )

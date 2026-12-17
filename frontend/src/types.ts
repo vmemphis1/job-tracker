@@ -1,6 +1,6 @@
 export type Priority = "A" | "B" | "C";
 export type JobBucket = "tracked" | "new_find" | "archived";
-export type AtsType = "greenhouse" | "lever" | "ashby" | "smartrecruiters";
+export type AtsType = "greenhouse" | "lever" | "ashby" | "smartrecruiters" | "personio";
 
 export const ACTIVE_APPLICATION_STATUSES = [
   "Shortlisted",
@@ -18,6 +18,7 @@ export const APPLICATION_STATUSES = [
 
 export const LISTING_STATUSES = [
   "Not started",
+  "Closed",
   "Skipped",
   "Not for me",
 ] as const;
@@ -31,6 +32,7 @@ export const JOB_STATUSES = [
   "Interviewing",
   "Offer",
   "Rejected",
+  "Closed",
   "Skipped",
   "Not for me",
 ] as const;
@@ -40,9 +42,16 @@ export const WATCHLIST_STATUSES = [
   "Opened",
   "Applied",
   "Rejected",
+  "Closed",
   "Skipped",
   "Not for me",
 ] as const;
+
+export interface JobLocation {
+  country: string | null;
+  city: string | null;
+  remote: boolean;
+}
 
 export interface Job {
   id: number;
@@ -53,6 +62,7 @@ export interface Job {
   company: string;
   role: string;
   location: string;
+  locations: JobLocation[];
   region: string;
   track: string;
   level: string;
@@ -73,6 +83,12 @@ export interface Job {
   updated_at: string;
 }
 
+export interface WatchlistOpening {
+  date: string;
+  kind: "confirmed" | "estimated";
+  source: string;
+}
+
 export interface WatchlistItem {
   id: number;
   priority: Priority;
@@ -81,6 +97,11 @@ export interface WatchlistItem {
   location: string;
   track: string;
   expected_open: string;
+  confirmed_open_date: string | null;
+  previous_open_date: string | null;
+  previous_open_source: string;
+  opening: WatchlistOpening | null;
+  closes_date: string;
   why_watch: string;
   eligibility_notes: string;
   link: string;
@@ -90,7 +111,13 @@ export interface WatchlistItem {
   updated_at: string;
 }
 
+export interface EmployerPreference {
+  name: string;
+  preference: "favourite" | "avoid";
+}
+
 export interface Company {
+  targeted: boolean;
   id: number;
   name: string;
   ats: AtsType;
@@ -116,11 +143,14 @@ export interface RegionRule {
   remote_global: boolean;
 }
 
-export interface SearchProfile {
-  candidate_name: string;
+export interface CandidateProfile {
   candidate_summary: string;
   candidate_skills: string[];
   target_roles: string[];
+}
+
+export interface SearchRules {
+  restrict_locations: boolean;
   regions: RegionRule[];
   role_include_keywords: string[];
   role_exclude_keywords: string[];
@@ -133,6 +163,10 @@ export interface SearchProfile {
   exclude_later_grad_programs: boolean;
   top_sectors: string[];
   excluded_employers: string[];
+}
+
+export interface SearchProfile extends CandidateProfile, SearchRules {
+  candidate_name: string;
 }
 
 export interface LlmConfig {
@@ -219,6 +253,8 @@ export interface DeadlineItem {
 
 export interface DashboardData {
   kpis: {
+    available_count: number;
+    recent_count: number;
     tracked_total: number;
     applications_total: number;
     rejected_count: number;

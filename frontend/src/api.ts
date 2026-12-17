@@ -1,7 +1,9 @@
 import type {
   AllSettings,
+  CandidateProfile,
   Company,
   DashboardData,
+  EmployerPreference,
   ExcelImportResult,
   Job,
   LlmConfig,
@@ -9,7 +11,7 @@ import type {
   ScanRun,
   ScanStatus,
   ScheduleConfig,
-  SearchProfile,
+  SearchRules,
   WatchlistItem,
 } from "./types";
 
@@ -48,14 +50,40 @@ function qs(params: Record<string, string | number | boolean | undefined | null>
 }
 
 export const api = {
+  resetListings: () => request<{ moved: number }>("/api/settings/listings/reset", { method: "POST" }),
+  addToListings: (id: number) => request<Job>(`/api/jobs/${id}/add-to-listings`, { method: "POST" }),
   // Dashboard
   getDashboard: (deadlineDays = 21) =>
     request<DashboardData>(`/api/dashboard${qs({ deadline_days: deadlineDays })}`),
 
+  checkResume: (body: FormData) =>
+    request<{
+      checks: Record<string, boolean>;
+      findings: Record<string, string[]>;
+      text: string;
+      comparison: {
+        agreement: "agree" | "differ" | "incomplete";
+        errors: Record<string, string>;
+        reports: Array<{
+          name: string;
+          words: number;
+          text: string;
+          checks: Record<string, boolean>;
+        }>;
+      } | null;
+    }>("/api/resume/check", { method: "POST", body }),
+  draftCandidateProfile: (file: File) => {
+    const body = new FormData();
+    body.append("file", file);
+    return request<{ profile: CandidateProfile; review_extraction: boolean }>(
+      "/api/resume/profile-draft", { method: "POST", body },
+    );
+  },
+  getJob: (id: number) => request<Job>('/api/jobs/' + id),
   // Jobs
   listJobs: (params: {
     bucket?: string;
-    view?: "applications" | "listings" | "new_finds";
+    view?: "applications" | "available" | "recent" | "listings" | "new_finds";
     region?: string;
     status?: string;
     priority?: string;
@@ -110,26 +138,23 @@ export const api = {
   updateWatchlist: (id: number, data: Partial<WatchlistItem>) =>
     request<WatchlistItem>(`/api/watchlist/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
 
-  promoteWatchlist: (id: number, data: { region?: string; level?: string; status?: string }) =>
-    request<Job>(`/api/watchlist/${id}/promote`, { method: "POST", body: JSON.stringify(data) }),
-
   deleteWatchlist: (id: number) => request<void>(`/api/watchlist/${id}`, { method: "DELETE" }),
 
   // Companies
   listCompanies: (params: { ats?: string; sector?: string; enabled?: boolean; q?: string } = {}) =>
     request<Company[]>(`/api/companies${qs(params)}`),
 
-  createCompany: (data: Partial<Company>) =>
-    request<Company>("/api/companies", { method: "POST", body: JSON.stringify(data) }),
+  listEmployerPreferences: () => request<EmployerPreference[]>("/api/companies/preferences"),
 
-  importCompaniesJson: (items: unknown[]) =>
-    request<{ added: number; skipped: number }>("/api/companies/import-json", {
-      method: "POST",
-      body: JSON.stringify(items),
+  saveEmployerPreference: (
+    name: string,
+    preference: EmployerPreference["preference"] | null,
+    board?: Pick<Company, "ats" | "token">,
+  ) =>
+    request<void>("/api/companies/preferences", {
+      method: "PUT",
+      body: JSON.stringify({ name, preference, board }),
     }),
-
-  updateCompany: (id: number, data: Partial<Company>) =>
-    request<Company>(`/api/companies/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
 
   testCompany: (id: number) =>
     request<{
@@ -139,12 +164,11 @@ export const api = {
       sample: Array<{ title: string; location: string; posted: string | null }>;
     }>(`/api/companies/${id}/test`, { method: "POST" }),
 
-  deleteCompany: (id: number) => request<void>(`/api/companies/${id}`, { method: "DELETE" }),
-
   // Scans
   getScanStatus: () => request<ScanStatus>("/api/scans/status"),
   listScans: (limit = 25) => request<ScanRun[]>(`/api/scans${qs({ limit })}`),
   triggerScan: (data: {
+    title_query?: string;
     include_jobs?: boolean;
     include_phd?: boolean;
     dry_run?: boolean;
@@ -168,9 +192,11 @@ export const api = {
 
   // Settings
   getSettings: () => request<AllSettings>("/api/settings"),
-  updateProfile: (profile: SearchProfile) =>
-    request<SearchProfile>("/api/settings/profile", { method: "PUT", body: JSON.stringify(profile) }),
-  resetProfile: () => request<SearchProfile>("/api/settings/profile/reset", { method: "POST" }),
+  saveCandidateProfile: (profile: CandidateProfile) =>
+    request<CandidateProfile>("/api/settings/candidate-profile", { method: "PUT", body: JSON.stringify(profile) }),
+  updateSearchRules: (rules: SearchRules) =>
+    request<SearchRules>("/api/settings/search-rules", { method: "PUT", body: JSON.stringify(rules) }),
+  resetSearchRules: () => request<SearchRules>("/api/settings/search-rules/reset", { method: "POST" }),
   updateLlm: (config: LlmConfig) =>
     request<LlmConfig>("/api/settings/llm", { method: "PUT", body: JSON.stringify(config) }),
   testLlm: (config: LlmConfig) =>
