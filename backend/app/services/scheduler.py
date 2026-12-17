@@ -1,0 +1,254 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from datetime import datetime
+from typing import Any
+
+from app.database import db_session, get_all_settings, local_today_iso, utc_now_iso
+from app.schemas import ScanTriggerRequest
+from app.services.lifecycle import sync_job_lifecycle
+from app.services.llm_service import assess_job_with_llm
+from app.services.scanner import scan_job_boards
+
+
+class ScanManager:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.state: dict[str, Any] = {
+            "is_running": False,
+            "run_id": None,
+            "phase": "idle",
+            "message": "Ready",
+            "started_at": None,
+        }
+        self._last_scheduled_slot: str | None = None
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self.state)
+
+    def start_scan(self, req: ScanTriggerRequest, trigger: str = "manual") -> int:
+        with self._lock:
+            if self.state["is_running"]:
+                raise RuntimeError("A scan is already running.")
+            now = utc_now_iso()
+            with db_session() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO scan_runs (
+                        started_at, status, trigger, include_jobs, include_phd,
+                        total_scanned, new_seen, flagged_jobs, flagged_phd, error_count, summary_json, log_text
+                    ) VALUES (?, 'running', ?, ?, 0, 0, 0, 0, 0, 0, '{}', '')
+                    """,
+                    (
+                        now,
+                        "dry_run" if req.dry_run else trigger,
+                        1 if req.include_jobs else 0,
+                    ),
+                )
+                run_id = int(cur.lastrowid)
+
+            self.state.update({
+                "is_running": True,
+                "run_id": run_id,
+                "phase": "starting",
+                "message": "Preparing scan...",
+                "started_at": now,
+            })
+
+        thread = threading.Thread(
+            target=self._run_scan_worker,
+            args=(run_id, req),
+            daemon=True,
+        )
+        thread.start()
+        return run_id
+
+    def _set_phase(self, phase: str, message: str) -> None:
+        with self._lock:
+            self.state["phase"] = phase
+            self.state["message"] = message
+
+    def _run_scan_worker(self, run_id: int, req: ScanTriggerRequest) -> None:
+        log_lines: list[str] = []
+        summary: dict[str, Any] = {
+            "dry_run": req.dry_run,
+            "mark_seen_only": req.mark_seen_only,
+            "flagged_job_items": [],
+            "job_errors": [],
+            "ai_assessed": 0,
+            "ai_errors": [],
+        }
+        total_scanned = 0
+        new_seen = 0
+        flagged_jobs_count = 0
+        error_count = 0
+        status = "completed"
+
+        try:
+            with db_session() as conn:
+                settings = get_all_settings(conn)
+                companies = [dict(r) for r in conn.execute("SELECT * FROM companies WHERE enabled = 1").fetchall()]
+                known_job_keys = {r["key"] for r in conn.execute("SELECT key FROM seen_keys WHERE kind='job'").fetchall()}
+                known_job_keys |= {
+                    r["dedupe_key"] for r in conn.execute("SELECT dedupe_key FROM jobs WHERE dedupe_key IS NOT NULL").fetchall()
+                }
+
+            # ---- Job boards scan
+            job_result: dict[str, Any] | None = None
+            if req.include_jobs:
+                self._set_phase("jobs", f"Scanning {len(companies)} employer job boards...")
+                job_result = scan_job_boards(
+                    companies=companies,
+                    profile=settings.search_profile,
+                    known_keys=known_job_keys,
+                    mark_seen_only=req.mark_seen_only,
+                )
+                total_scanned += job_result["total_matched"]
+                new_seen += job_result["new_count"]
+                flagged_jobs_count = len(job_result["flagged"])
+                error_count += len(job_result["errors"])
+                summary["job_errors"] = job_result["errors"]
+                log_lines.append(
+                    f"Job boards: scanned {job_result['total_matched']} matching postings across {len(companies)} employers; "
+                    f"{job_result['new_count']} new; {flagged_jobs_count} flagged; {len(job_result['errors'])} errors."
+                )
+
+                # Optional AI enrichment on newly flagged jobs
+                use_ai = (req.auto_assess_ai or settings.llm_config.auto_assess_new_finds) and settings.llm_config.enabled
+                if use_ai and job_result["flagged"] and not req.mark_seen_only:
+                    self._set_phase("ai", f"Running AI assessment on {len(job_result['flagged'])} flagged roles...")
+                    for item in job_result["flagged"]:
+                        try:
+                            res = assess_job_with_llm(item, settings.search_profile, settings.llm_config)
+                            item["priority"] = res.priority
+                            item["fit"] = res.fit
+                            if res.why_fits:
+                                item["why_fits"] = res.why_fits
+                            if res.watch_outs:
+                                item["watch_outs"] = res.watch_outs
+                            if res.track_or_theme:
+                                item["track"] = res.track_or_theme
+                            summary["ai_assessed"] += 1
+                        except Exception as exc:  # noqa: BLE001
+                            summary["ai_errors"].append(f"{item['company']} — {item['role']}: {exc}")
+
+                for item in job_result["flagged"]:
+                    summary["flagged_job_items"].append({
+                        "priority": item["priority"],
+                        "company": item["company"],
+                        "role": item["role"],
+                        "location": item["location"],
+                        "region": item["region"],
+                        "link": item["link"],
+                    })
+                    log_lines.append(f"  [{item['priority']}] {item['company']}: {item['role']} ({item['location']})")
+
+            # ---- Persist results (unless dry run)
+            if not req.dry_run:
+                self._set_phase("saving", "Saving scan results to SQLite...")
+                now = utc_now_iso()
+                today = local_today_iso()
+                with db_session() as conn:
+                    if job_result:
+                        for stat in job_result["company_stats"]:
+                            conn.execute(
+                                "UPDATE companies SET last_scanned_at=?, last_job_count=?, last_error=?, updated_at=? WHERE id=?",
+                                (now, stat["count"], stat["error"], now, stat["id"]),
+                            )
+                        for key in job_result["all_keys"]:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO seen_keys (kind, key, first_seen_date) VALUES ('job', ?, ?)",
+                                (key, today),
+                            )
+                        for item in job_result["flagged"]:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO jobs (
+                                    bucket, dedupe_key, priority, fit, company, role, location, region, track,
+                                    level, why_fits, watch_outs, pay, posted_date, closes_date, found_date,
+                                    source, link, status, notes, years_required, description, created_at, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    item["bucket"], item["dedupe_key"], item["priority"], item["fit"],
+                                    item["company"], item["role"], item["location"], item["region"],
+                                    item["track"], item["level"], item["why_fits"], item["watch_outs"],
+                                    item["pay"], item["posted_date"], item["closes_date"], item["found_date"],
+                                    item["source"], item["link"], item["status"], item["notes"],
+                                    item["years_required"], item["description"], now, now,
+                                ),
+                            )
+                            conn.execute(
+                                "INSERT OR IGNORE INTO seen_keys (kind, key, first_seen_date) VALUES ('job', ?, ?)",
+                                (item["dedupe_key"], today),
+                            )
+                    sync_job_lifecycle(conn, today_iso=today)
+            else:
+                log_lines.insert(0, "DRY RUN — no database changes were saved.")
+
+        except Exception as exc:  # noqa: BLE001
+            status = "failed"
+            error_count += 1
+            log_lines.append(f"FATAL SCAN ERROR: {exc!r}")
+            summary["fatal_error"] = repr(exc)
+        finally:
+            finished_at = utc_now_iso()
+            with db_session() as conn:
+                conn.execute(
+                    """
+                    UPDATE scan_runs
+                    SET finished_at=?, status=?, total_scanned=?, new_seen=?, flagged_jobs=?,
+                        flagged_phd=0, error_count=?, summary_json=?, log_text=?
+                    WHERE id=?
+                    """,
+                    (
+                        finished_at, status, total_scanned, new_seen, flagged_jobs_count,
+                        error_count, json.dumps(summary), "\n".join(log_lines), run_id,
+                    ),
+                )
+            with self._lock:
+                self.state.update({
+                    "is_running": False,
+                    "phase": "idle",
+                    "message": "Scan completed" if status == "completed" else "Scan failed",
+                })
+
+    async def scheduler_loop(self) -> None:
+        """Background ticker checking whether a scheduled scan should trigger."""
+        while True:
+            try:
+                await asyncio.sleep(60)
+                with db_session() as conn:
+                    sync_job_lifecycle(conn)
+                    cfg = get_all_settings(conn).schedule_config
+                if not cfg.enabled:
+                    continue
+                now = datetime.now()
+                slot = f"{now.date().isoformat()}-{now.hour:02d}:{now.minute:02d}"
+                if (
+                    now.weekday() in cfg.days_of_week
+                    and now.hour == cfg.hour
+                    and abs(now.minute - cfg.minute) <= 1
+                    and self._last_scheduled_slot != slot
+                    and not self.get_status()["is_running"]
+                ):
+                    self._last_scheduled_slot = slot
+                    self.start_scan(
+                        ScanTriggerRequest(
+                            include_jobs=cfg.include_jobs,
+                            include_phd=False,
+                            dry_run=False,
+                            auto_assess_ai=cfg.auto_assess_ai,
+                        ),
+                        trigger="scheduled",
+                    )
+            except asyncio.CancelledError:
+                break
+            except Exception:  # noqa: BLE001
+                continue
+
+
+scan_manager = ScanManager()

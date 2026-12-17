@@ -8,17 +8,18 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
-from app import config
+from app.config import FRONTEND_DIST_DIR
 from app.database import init_db
-from app.routers import companies, postings, searches, settings, summary, sync, tracker
-from app.services.sync import sync_manager
+from app.routers import companies, dashboard, excel, jobs, scans, settings, watchlist
+from app.services.scheduler import scan_manager
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db()
-    task = asyncio.create_task(sync_manager.scheduler_loop())
+    task = asyncio.create_task(scan_manager.scheduler_loop())
     try:
         yield
     finally:
@@ -29,10 +30,16 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             pass
 
 
-app = FastAPI(title="Job Tracker API", version="2.0.0", lifespan=lifespan)
+app = FastAPI(
+    title="Job Tracker API",
+    version="0.1.0",
+    lifespan=lifespan,
+)
 
 # The front ends allowed to call the API: the built app served by this server, and the Vite dev server.
-LOCAL_ORIGINS = {f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (8000, 5173)}
+LOCAL_ORIGINS = {
+    f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (8000, 5173, 3000)
+}
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -41,12 +48,11 @@ async def reject_cross_site_writes(request: Request, call_next):
     """Blocks other websites from changing data through this local server.
 
     CORS stops other sites reading responses, but browsers still send simple cross-site requests such as
-    form posts. Browsers always send an Origin header with those, so any write from an origin that is not
-    this app is refused.
+    form posts, which could import a workbook, delete jobs or start a scan. Browsers always send an Origin
+    header with those, so any write from an origin that is not this app is refused.
     """
     origin = request.headers.get("origin")
-    same_origin = origin == f"http://{request.headers.get('host', '')}"  # the host is already limited to this machine
-    if request.method in UNSAFE_METHODS and origin is not None and origin not in LOCAL_ORIGINS and not same_origin:
+    if request.method in UNSAFE_METHODS and origin is not None and origin not in LOCAL_ORIGINS:
         return JSONResponse({"detail": "Cross-site requests are not allowed."}, status_code=403)
     return await call_next(request)
 
@@ -63,8 +69,13 @@ app.add_middleware(
 # own domain name at 127.0.0.1 so that the browser lets its scripts read this server's responses.
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 
-for module in (postings, tracker, searches, companies, sync, settings, summary):
-    app.include_router(module.router)
+app.include_router(dashboard.router)
+app.include_router(jobs.router)
+app.include_router(watchlist.router)
+app.include_router(companies.router)
+app.include_router(scans.router)
+app.include_router(settings.router)
+app.include_router(excel.router)
 
 
 @app.get("/api/health")
@@ -72,15 +83,19 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+# Serve the built front end when it exists (single-server local mode).
+if FRONTEND_DIST_DIR.exists() and (FRONTEND_DIST_DIR / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST_DIR / "assets")), name="assets")
+
+
 @app.get("/{full_path:path}", include_in_schema=False)
 def serve_spa(full_path: str) -> FileResponse:
-    dist_root = config.FRONTEND_DIST_DIR.resolve()
+    dist_root = FRONTEND_DIST_DIR.resolve()
     index = dist_root / "index.html"
     if full_path.startswith("api/") or not index.is_file():
         raise HTTPException(status_code=404, detail="Not found")
     # Resolve the path and refuse anything outside dist, such as an encoded "../".
     candidate = (dist_root / full_path).resolve()
     if full_path and candidate.is_relative_to(dist_root) and candidate.is_file():
-        headers = {"Cache-Control": "public, max-age=31536000, immutable"} if full_path.startswith("assets/") else None
-        return FileResponse(str(candidate), headers=headers)
-    return FileResponse(str(index), headers={"Cache-Control": "no-cache"})
+        return FileResponse(str(candidate))
+    return FileResponse(str(index))

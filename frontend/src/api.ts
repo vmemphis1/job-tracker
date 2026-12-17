@@ -1,121 +1,194 @@
 import type {
   AllSettings,
-  AppStatus,
-  Assessment,
-  Ats,
-  BoardCandidate,
   Company,
-  LinkPreview,
+  DashboardData,
+  ExcelImportResult,
+  Job,
   LlmConfig,
-  PostingDetail,
-  PostingSummary,
-  Profile,
-  SavedSearch,
-  SearchParams,
-  Summary,
-  SyncConfig,
-  SyncRun,
-  SyncStatus,
-  TrackerItem,
+  Priority,
+  ScanRun,
+  ScanStatus,
+  ScheduleConfig,
+  SearchProfile,
+  WatchlistItem,
 } from "./types";
-
-export class ApiError extends Error {
-  constructor(message: string, public status: number) {
-    super(message);
-  }
-}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
+    headers: init?.body instanceof FormData ? undefined : { "Content-Type": "application/json" },
     ...init,
-    headers: init?.body ? { "Content-Type": "application/json", ...init.headers } : init?.headers,
   });
   if (!res.ok) {
-    let message = `Something went wrong (${res.status})`;
+    let message = `Request failed (${res.status})`;
     try {
       const data = await res.json();
-      if (typeof data?.detail === "string") message = data.detail;
-      else if (Array.isArray(data?.detail)) message = data.detail.map((d: { msg: string }) => d.msg).join("; ");
+      if (data?.detail) {
+        message = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
+      }
     } catch {
-      // not JSON
+      // ignore json parse failure
     }
-    throw new ApiError(message, res.status);
+    throw new Error(message);
   }
-  if (res.status === 204) return undefined as T;
+  if (res.status === 204) {
+    return undefined as T;
+  }
   return res.json() as Promise<T>;
 }
 
-const post = <T>(path: string, body?: unknown) =>
-  request<T>(path, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) });
-const patch = <T>(path: string, body: unknown) => request<T>(path, { method: "PATCH", body: JSON.stringify(body) });
-const put = <T>(path: string, body: unknown) => request<T>(path, { method: "PUT", body: JSON.stringify(body) });
-const del = <T>(path: string) => request<T>(path, { method: "DELETE" });
+function qs(params: Record<string, string | number | boolean | undefined | null>): string {
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== "") {
+      sp.set(k, String(v));
+    }
+  }
+  const str = sp.toString();
+  return str ? `?${str}` : "";
+}
 
 export const api = {
-  summary: () => request<Summary>("/api/summary"),
+  // Dashboard
+  getDashboard: (deadlineDays = 21) =>
+    request<DashboardData>(`/api/dashboard${qs({ deadline_days: deadlineDays })}`),
 
-  // Search
-  search: (params: SearchParams, offset = 0, limit = 40, signal?: AbortSignal) =>
-    request<{ total: number; items: PostingSummary[] }>("/api/postings/search", {
+  // Jobs
+  listJobs: (params: {
+    bucket?: string;
+    view?: "applications" | "listings" | "new_finds";
+    region?: string;
+    status?: string;
+    priority?: string;
+    track?: string;
+    level?: string;
+    q?: string;
+    sort?: string;
+  }) => request<Job[]>(`/api/jobs${qs(params)}`),
+
+  getJobFacets: (bucket = "all") =>
+    request<{ regions: string[]; tracks: string[]; levels: string[]; statuses: string[] }>(
+      `/api/jobs/facets${qs({ bucket })}`
+    ),
+
+  createJob: (data: Partial<Job>) =>
+    request<Job>("/api/jobs", { method: "POST", body: JSON.stringify(data) }),
+
+  importJobsJson: (items: unknown[]) =>
+    request<{ added: number; skipped: number }>("/api/jobs/import-json", {
       method: "POST",
-      body: JSON.stringify({ params, offset, limit }),
-      signal,
+      body: JSON.stringify(items),
     }),
-  markAllSeen: (params: SearchParams) => post<{ updated: number }>("/api/postings/mark-seen", params),
-  locations: (prefix: string) => request<string[]>(`/api/postings/locations?prefix=${encodeURIComponent(prefix)}`),
 
-  // Postings
-  posting: (id: number) => request<PostingDetail>(`/api/postings/${id}`),
-  markSeen: (id: number) => post<void>(`/api/postings/${id}/seen`),
-  markUnseen: (id: number) => post<void>(`/api/postings/${id}/unseen`),
-  hide: (id: number) => post<void>(`/api/postings/${id}/hide`),
-  unhide: (id: number) => del<void>(`/api/postings/${id}/hide`),
-  editManual: (id: number, data: Partial<Pick<PostingDetail, "title" | "company" | "location" | "url" | "description">>) =>
-    patch<PostingDetail>(`/api/postings/${id}`, data),
-  assess: (id: number) => post<Assessment>(`/api/postings/${id}/assess`),
+  updateJob: (id: number, data: Partial<Job>) =>
+    request<Job>(`/api/jobs/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
 
-  // Tracker
-  tracker: () => request<TrackerItem[]>("/api/tracker"),
-  track: (posting_id: number, status: AppStatus = "saved") => post<PostingDetail>("/api/tracker", { posting_id, status }),
-  addManual: (data: { title: string; company: string; location: string; url: string; description: string; notes: string; status: AppStatus }) =>
-    post<PostingDetail>("/api/tracker/manual", data),
-  previewLink: (url: string) => post<LinkPreview>("/api/tracker/preview-link", { url }),
-  trackLink: (url: string, status: AppStatus) => post<PostingDetail>("/api/tracker/from-link", { url, status }),
-  updateApplication: (
+  promoteJob: (
     id: number,
-    data: Partial<{ status: AppStatus; notes: string; next_step: string; follow_up_on: string; closes_on: string; applied_at: string }>
-  ) => patch<PostingDetail>(`/api/tracker/${id}`, data),
-  untrack: (id: number) => del<void>(`/api/tracker/${id}`),
+    data: { region?: string; track?: string; status?: string; priority?: Priority; fit?: number }
+  ) => request<Job>(`/api/jobs/${id}/promote`, { method: "POST", body: JSON.stringify(data) }),
 
-  // Saved searches
-  createSearch: (name: string, params: SearchParams) => post<SavedSearch>("/api/searches", { name, params }),
-  updateSearch: (id: number, data: { name?: string; params?: SearchParams }) => patch<SavedSearch>(`/api/searches/${id}`, data),
-  openedSearch: (id: number) => post<SavedSearch>(`/api/searches/${id}/opened`),
-  deleteSearch: (id: number) => del<void>(`/api/searches/${id}`),
+  aiAssessJob: (id: number) =>
+    request<Job>(`/api/jobs/${id}/ai-assess`, { method: "POST" }),
+
+  bulkJobs: (data: {
+    ids: number[];
+    action: "set_status" | "promote" | "archive" | "delete" | "set_priority";
+    status?: string;
+    region?: string;
+    priority?: Priority;
+  }) => request<{ affected: number }>("/api/jobs/bulk", { method: "POST", body: JSON.stringify(data) }),
+
+  deleteJob: (id: number) => request<void>(`/api/jobs/${id}`, { method: "DELETE" }),
+
+  // Watchlist
+  listWatchlist: (params: { status?: string; priority?: string; q?: string } = {}) =>
+    request<WatchlistItem[]>(`/api/watchlist${qs(params)}`),
+
+  createWatchlist: (data: Partial<WatchlistItem>) =>
+    request<WatchlistItem>("/api/watchlist", { method: "POST", body: JSON.stringify(data) }),
+
+  updateWatchlist: (id: number, data: Partial<WatchlistItem>) =>
+    request<WatchlistItem>(`/api/watchlist/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
+
+  promoteWatchlist: (id: number, data: { region?: string; level?: string; status?: string }) =>
+    request<Job>(`/api/watchlist/${id}/promote`, { method: "POST", body: JSON.stringify(data) }),
+
+  deleteWatchlist: (id: number) => request<void>(`/api/watchlist/${id}`, { method: "DELETE" }),
 
   // Companies
-  companies: () => request<Company[]>("/api/companies"),
-  lookupBoards: (query: string) => post<BoardCandidate[]>("/api/companies/lookup", { query }),
-  follow: (ats: Ats, token: string, name = "") => post<Company>("/api/companies", { ats, token, name }),
-  updateCompany: (id: number, data: { name?: string; enabled?: boolean }) => patch<Company>(`/api/companies/${id}`, data),
-  unfollow: (id: number) => del<void>(`/api/companies/${id}`),
+  listCompanies: (params: { ats?: string; sector?: string; enabled?: boolean; q?: string } = {}) =>
+    request<Company[]>(`/api/companies${qs(params)}`),
 
-  // Sync
-  syncStatus: () => request<SyncStatus>("/api/sync/status"),
-  syncNow: () => post<SyncStatus & { started: boolean }>("/api/sync"),
-  syncRuns: (limit = 15) => request<SyncRun[]>(`/api/sync/runs?limit=${limit}`),
+  createCompany: (data: Partial<Company>) =>
+    request<Company>("/api/companies", { method: "POST", body: JSON.stringify(data) }),
 
-  // Settings & data
-  settings: () => request<AllSettings>("/api/settings"),
-  saveProfile: (p: Profile) => put<Profile>("/api/settings/profile", p),
-  saveSync: (c: SyncConfig) => put<SyncConfig>("/api/settings/sync", c),
-  saveLlm: (c: LlmConfig) => put<LlmConfig>("/api/settings/llm", c),
-  testLlm: (c: LlmConfig) => post<{ ok: boolean; message: string }>("/api/settings/llm/test", c),
-  exportUrl: "/api/data/export",
-  importBackup: (text: string) =>
-    request<{ companies: number; saved_searches: number; tracked: number; hidden: number }>("/api/data/import", {
+  importCompaniesJson: (items: unknown[]) =>
+    request<{ added: number; skipped: number }>("/api/companies/import-json", {
       method: "POST",
-      body: text,
+      body: JSON.stringify(items),
     }),
-  unhideAll: () => del<{ unhidden: number }>("/api/data/hidden"),
+
+  updateCompany: (id: number, data: Partial<Company>) =>
+    request<Company>(`/api/companies/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
+
+  testCompany: (id: number) =>
+    request<{
+      ok: boolean;
+      total_jobs: number;
+      error?: string;
+      sample: Array<{ title: string; location: string; posted: string | null }>;
+    }>(`/api/companies/${id}/test`, { method: "POST" }),
+
+  deleteCompany: (id: number) => request<void>(`/api/companies/${id}`, { method: "DELETE" }),
+
+  // Scans
+  getScanStatus: () => request<ScanStatus>("/api/scans/status"),
+  listScans: (limit = 25) => request<ScanRun[]>(`/api/scans${qs({ limit })}`),
+  triggerScan: (data: {
+    include_jobs?: boolean;
+    include_phd?: boolean;
+    dry_run?: boolean;
+    auto_assess_ai?: boolean;
+    mark_seen_only?: boolean;
+  }) => request<{ run_id: number; status: ScanStatus }>("/api/scans/trigger", {
+    method: "POST",
+    body: JSON.stringify(data),
+  }),
+  getSeenStats: () => request<{ job: number }>("/api/scans/seen-stats"),
+  importSeenFile: (kind: "job", file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return request<{ imported: number; total_in_file: number }>(`/api/scans/import-seen?kind=${kind}`, {
+      method: "POST",
+      body: fd,
+    });
+  },
+  clearSeenKeys: (kind: "job") =>
+    request<{ deleted: number }>(`/api/scans/seen/${kind}`, { method: "DELETE" }),
+
+  // Settings
+  getSettings: () => request<AllSettings>("/api/settings"),
+  updateProfile: (profile: SearchProfile) =>
+    request<SearchProfile>("/api/settings/profile", { method: "PUT", body: JSON.stringify(profile) }),
+  resetProfile: () => request<SearchProfile>("/api/settings/profile/reset", { method: "POST" }),
+  updateLlm: (config: LlmConfig) =>
+    request<LlmConfig>("/api/settings/llm", { method: "PUT", body: JSON.stringify(config) }),
+  testLlm: (config: LlmConfig) =>
+    request<{ ok: boolean; message: string }>("/api/settings/llm/test", {
+      method: "POST",
+      body: JSON.stringify(config),
+    }),
+  updateSchedule: (config: ScheduleConfig) =>
+    request<ScheduleConfig>("/api/settings/schedule", { method: "PUT", body: JSON.stringify(config) }),
+
+  // Excel
+  importExcel: (file: File, overwriteExisting = false) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return request<ExcelImportResult>(`/api/excel/import?overwrite_existing=${overwriteExisting}`, {
+      method: "POST",
+      body: fd,
+    });
+  },
+  exportExcelUrl: "/api/excel/export",
 };

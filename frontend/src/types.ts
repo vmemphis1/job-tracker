@@ -1,189 +1,138 @@
-export type Seniority = "intern" | "entry" | "mid" | "senior" | "lead";
-export type Workplace = "remote" | "hybrid" | "onsite";
-export type JobType = "full_time" | "part_time" | "contract" | "internship" | "temporary";
-export type AppStatus = "saved" | "applied" | "interviewing" | "offer" | "rejected" | "archived";
-export type Ats = "greenhouse" | "lever" | "ashby" | "smartrecruiters";
+export type Priority = "A" | "B" | "C";
+export type JobBucket = "tracked" | "new_find" | "archived";
+export type AtsType = "greenhouse" | "lever" | "ashby" | "smartrecruiters";
 
-export interface SearchParams {
-  q: string;
-  where: string;
-  posted_days: number | null;
-  seniority: Seniority[];
-  workplace: Workplace[];
-  job_type: JobType[];
-  company_ids: number[];
-  max_years: number | null;
-  pay_listed: boolean;
-  in_description: boolean;
-  only_unseen: boolean;
-  hide_tracked: boolean;
-  show_hidden: boolean;
-  sort: "relevance" | "newest";
-}
+export const ACTIVE_APPLICATION_STATUSES = [
+  "Shortlisted",
+  "In progress",
+  "Applied",
+  "Online assessment",
+  "Interviewing",
+  "Offer",
+] as const;
 
-export const DEFAULT_PARAMS: SearchParams = {
-  q: "",
-  where: "",
-  posted_days: null,
-  seniority: [],
-  workplace: [],
-  job_type: [],
-  company_ids: [],
-  max_years: null,
-  pay_listed: false,
-  in_description: false,
-  only_unseen: false,
-  hide_tracked: false,
-  show_hidden: false,
-  sort: "relevance",
-};
+export const APPLICATION_STATUSES = [
+  ...ACTIVE_APPLICATION_STATUSES,
+  "Rejected",
+] as const;
 
-export interface PostingSummary {
+export const LISTING_STATUSES = [
+  "Not started",
+  "Skipped",
+  "Not for me",
+] as const;
+
+export const JOB_STATUSES = [
+  "Not started",
+  "Shortlisted",
+  "In progress",
+  "Applied",
+  "Online assessment",
+  "Interviewing",
+  "Offer",
+  "Rejected",
+  "Skipped",
+  "Not for me",
+] as const;
+
+export const WATCHLIST_STATUSES = [
+  "Watching",
+  "Opened",
+  "Applied",
+  "Rejected",
+  "Skipped",
+  "Not for me",
+] as const;
+
+export interface Job {
   id: number;
-  key: string;
-  source: string;
-  company_id: number | null;
+  bucket: JobBucket;
+  dedupe_key: string | null;
+  priority: Priority;
+  fit: number | null;
   company: string;
-  title: string;
+  role: string;
   location: string;
-  department: string;
-  url: string;
-  posted_at: string | null;
-  first_seen_at: string;
-  closed_at: string | null;
-  viewed_at: string | null;
-  seniority: Seniority;
-  workplace: Workplace;
-  employment_type: JobType;
-  salary: string;
-  years_required: number | null;
-  hidden: boolean;
-  is_new: boolean;
-  application_status: AppStatus | null;
-}
-
-export interface Application {
-  id: number;
-  posting_id: number;
-  status: AppStatus;
+  region: string;
+  track: string;
+  level: string;
+  why_fits: string;
+  watch_outs: string;
+  pay: string;
+  posted_date: string | null;
+  closes_date: string | null;
+  found_date: string | null;
+  source: string;
+  link: string;
+  status: string;
   notes: string;
-  next_step: string;
-  follow_up_on: string | null;
-  closes_on: string | null;
+  years_required: number | null;
+  description: string;
   applied_at: string | null;
   created_at: string;
   updated_at: string;
 }
 
-export interface AppEvent {
+export interface WatchlistItem {
   id: number;
-  at: string;
-  kind: "created" | "status";
-  from_status: AppStatus | null;
-  to_status: AppStatus | null;
-}
-
-export interface Assessment {
-  fit: number;
-  summary: string;
-  why_fits: string;
-  watch_outs: string;
-  model: string;
-  created_at: string;
-}
-
-export interface PostingDetail extends PostingSummary {
-  description: string;
-  application: Application | null;
-  events: AppEvent[];
-  assessment: Assessment | null;
-}
-
-export interface TrackerItem extends Application {
-  posting: PostingSummary;
-}
-
-export interface LinkPreview {
-  supported: boolean;
-  posting_id: number | null;
-  title: string;
+  priority: Priority;
   company: string;
+  program: string;
   location: string;
-  description: string;
-  application_status: AppStatus | null;
-}
-
-export interface SavedSearch {
-  id: number;
-  name: string;
-  params: SearchParams;
-  new_count: number;
-  last_viewed_at: string;
+  track: string;
+  expected_open: string;
+  why_watch: string;
+  eligibility_notes: string;
+  link: string;
+  status: string;
+  notes: string;
   created_at: string;
+  updated_at: string;
 }
 
 export interface Company {
   id: number;
   name: string;
-  ats: Ats;
+  ats: AtsType;
   token: string;
+  sector: string;
   enabled: boolean;
-  board_url: string;
-  open_jobs: number;
-  last_synced_at: string | null;
+  last_scanned_at: string | null;
+  last_job_count: number | null;
   last_error: string | null;
   created_at: string;
+  updated_at: string;
 }
 
-export interface BoardCandidate {
-  ats: Ats;
-  token: string;
+export interface RegionRule {
+  id: string;
   name: string;
-  job_count: number;
-  url: string;
-  sample: string[];
-  company_id: number | null;
+  short_label: string;
+  patterns: string[];
+  max_years_early: number;
+  max_years_open: number;
+  priority_boost: number;
+  watch_note: string;
+  remote_global: boolean;
 }
 
-export interface SyncRun {
-  id: number;
-  started_at: string;
-  finished_at: string | null;
-  trigger: string;
-  status: "running" | "completed" | "partial" | "failed";
-  companies: number;
-  postings: number;
-  new_postings: number;
-  closed_postings: number;
-  errors: Array<{ company: string; error: string }>;
-}
-
-export interface SyncStatus {
-  running: boolean;
-  message: string;
-  done: number;
-  total: number;
-  started_at: string | null;
-  last_run: SyncRun | null;
-}
-
-export interface Summary {
-  tracker: { by_status: Partial<Record<AppStatus, number>>; active: number; due: number };
-  companies: { total: number; followed: number; errors: number };
-  open_jobs: number;
-  saved_searches: SavedSearch[];
-  sync: SyncStatus;
-}
-
-export interface Profile {
-  summary: string;
-  looking_for: string;
-  skills: string[];
-}
-
-export interface SyncConfig {
-  enabled: boolean;
-  interval_hours: number;
+export interface SearchProfile {
+  candidate_name: string;
+  candidate_summary: string;
+  candidate_skills: string[];
+  target_roles: string[];
+  regions: RegionRule[];
+  role_include_keywords: string[];
+  role_exclude_keywords: string[];
+  exclude_senior_titles: boolean;
+  senior_keywords: string[];
+  early_strong_keywords: string[];
+  early_weak_keywords: string[];
+  exclude_internships: boolean;
+  exclude_phd_required: boolean;
+  exclude_later_grad_programs: boolean;
+  top_sectors: string[];
+  excluded_employers: string[];
 }
 
 export interface LlmConfig {
@@ -193,13 +142,116 @@ export interface LlmConfig {
   model: string;
   /** Write-only: the server never sends a saved key back. Leave blank to keep the saved key. */
   api_key: string;
+  auto_assess_new_finds: boolean;
+  /** Set by the server: whether a key is saved. */
   has_api_key: boolean;
+  /** Ask the server to remove the saved key. */
   clear_api_key?: boolean;
 }
 
+export interface ScheduleConfig {
+  enabled: boolean;
+  days_of_week: number[];
+  hour: number;
+  minute: number;
+  include_jobs: boolean;
+  include_phd: boolean;
+  auto_assess_ai: boolean;
+}
+
 export interface AllSettings {
-  profile: Profile;
-  sync: SyncConfig;
-  llm: LlmConfig;
-  data_dir: string;
+  search_profile: SearchProfile;
+  llm_config: LlmConfig;
+  schedule_config: ScheduleConfig;
+}
+
+export interface ScanStatus {
+  is_running: boolean;
+  run_id: number | null;
+  phase: string;
+  message: string;
+  started_at: string | null;
+}
+
+export interface ScanRun {
+  id: number;
+  started_at: string;
+  finished_at: string | null;
+  status: string;
+  trigger: string;
+  include_jobs: boolean;
+  total_scanned: number;
+  new_seen: number;
+  flagged_jobs: number;
+  error_count: number;
+  summary: {
+    dry_run?: boolean;
+    mark_seen_only?: boolean;
+    flagged_job_items?: Array<{
+      priority: Priority;
+      company: string;
+      role: string;
+      location: string;
+      region: string;
+      link: string;
+    }>;
+    job_errors?: Array<{ company: string; error: string }>;
+    ai_assessed?: number;
+    ai_errors?: string[];
+    fatal_error?: string;
+  };
+  log_text: string;
+}
+
+export interface DeadlineItem {
+  kind: "job";
+  id: number;
+  bucket: string;
+  priority: Priority;
+  org: string;
+  title: string;
+  region_or_city: string;
+  closes_date: string;
+  days_left: number;
+  status: string;
+  link: string;
+}
+
+export interface DashboardData {
+  kpis: {
+    tracked_total: number;
+    applications_total: number;
+    rejected_count: number;
+    listings_total: number;
+    new_finds_unreviewed: number;
+    new_finds_total: number;
+    applied_count: number;
+    interviewing_count: number;
+    offer_count: number;
+    watchlist_watching: number;
+    companies_enabled: number;
+    companies_total: number;
+    seen_jobs: number;
+  };
+  status_breakdown: Record<string, number>;
+  region_breakdown: Array<{ region: string; count: number }>;
+  upcoming_deadlines: DeadlineItem[];
+  recent_new_finds: Array<Partial<Job> & { id: number; company: string; role: string; priority: Priority }>;
+  watchlist_highlights: Array<Partial<WatchlistItem> & { id: number; company: string; program: string; priority: Priority }>;
+  has_imported: boolean;
+  last_scan: ScanRun | null;
+  scan_status: ScanStatus;
+  schedule_enabled: boolean;
+  llm_enabled: boolean;
+}
+
+export interface ExcelImportResult {
+  sheets_processed: string[];
+  jobs_added: number;
+  jobs_updated: number;
+  jobs_skipped: number;
+  new_finds_added: number;
+  watchlist_added: number;
+  watchlist_skipped: number;
+  seen_keys_added: number;
 }
