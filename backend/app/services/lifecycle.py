@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 
 from app.database import local_today_iso, utc_now_iso
+from app.services.discovery import board_reference
 
 AVAILABLE = "bucket='tracked' AND status='Not started'"
 NEW_FINDS = "bucket='new_find' AND status='Not started'"
@@ -14,6 +15,19 @@ VISIBLE_NEW_FINDS = f"""{NEW_FINDS} AND NOT EXISTS (
 
 LISTING_STATUSES = ("Not started", "Closed", "Skipped", "Not for me")
 APPLIED_DEADLINE_PROTECTED_STATUSES = ("Applied", "Online assessment", "Interviewing", "Offer", "Rejected")
+
+
+def refresh_job_details(conn: sqlite3.Connection, items: list[dict], now: str) -> int:
+    """Fill gaps in open listings, leaving applications and manually entered facts alone."""
+    return conn.executemany(
+        f"""UPDATE jobs SET years_required=coalesce(years_required, :years),
+            description=:description, detail_loaded=1, updated_at=:now,
+            pay=CASE WHEN pay IN ('', 'Not stated') THEN :pay ELSE pay END,
+            level=CASE WHEN level IN ('', 'Open level') THEN :level ELSE level END,
+            closes_date=coalesce(closes_date, :closes)
+            WHERE dedupe_key=:key AND detail_loaded=0 AND {OPEN_POSTINGS}""",
+        (details | {"now": now} for details in items if details.get("description")),
+    ).rowcount
 
 
 def sync_job_lifecycle(conn: sqlite3.Connection, today_iso: str | None = None) -> dict[str, int]:
@@ -82,8 +96,12 @@ def sync_job_lifecycle(conn: sqlite3.Connection, today_iso: str | None = None) -
 def archive_withdrawn(conn: sqlite3.Connection, boards: dict[str, set[str]], now: str) -> None:
     """Only reconcile boards that returned a complete snapshot, before search filters."""
     missing = []
-    for row in conn.execute(f"SELECT id, dedupe_key FROM jobs WHERE {OPEN_POSTINGS}"):
+    for row in conn.execute(f"SELECT id, dedupe_key, link FROM jobs WHERE {OPEN_POSTINGS}"):
         key = row["dedupe_key"] or ""
+        if key.startswith("feed:") and (reference := board_reference(row["link"])):
+            # A directory can omit a live job, but its verified employer board
+            # can confirm the same requisition has been withdrawn.
+            key = ":".join(reference)
         prefix = key.rpartition(":")[0] + ":"
         if prefix in boards and key not in boards[prefix]:
             missing.append((now, row["id"]))

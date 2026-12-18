@@ -85,6 +85,20 @@ def test_api_key_is_write_only(tmp_path: Path, monkeypatch) -> None:
         assert db.load_llm_config(conn).api_key == ""
 
 
+def test_gemini_connection_explains_denied_access_without_echoing_key(monkeypatch):
+    from app.schemas import LlmConfig
+    from app.services import llm_service
+
+    def denied(self, url, **kwargs):
+        return httpx.Response(403, json={"error": {"message": "key test-secret", "details": [
+            {"reason": "API_KEY_SERVICE_BLOCKED"}]}})
+
+    monkeypatch.setattr(httpx.Client, "post", denied)
+    with pytest.raises(ValueError, match="API restrictions") as exc:
+        llm_service.test_llm_connection(LlmConfig(provider="gemini", api_key="test-secret"))
+    assert "test-secret" not in str(exc.value)
+
+
 def test_database_file_is_private_to_the_owner(tmp_path: Path, monkeypatch) -> None:
     _make_client(tmp_path, monkeypatch)
     assert (tmp_path / "api_test.db").stat().st_mode & 0o077 == 0

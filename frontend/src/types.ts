@@ -120,7 +120,7 @@ export interface Company {
   targeted: boolean;
   id: number;
   name: string;
-  ats: AtsType;
+  ats: AtsType | "amazon" | "atlassian" | "virgin" | "workday";
   token: string;
   sector: string;
   enabled: boolean;
@@ -131,41 +131,13 @@ export interface Company {
   updated_at: string;
 }
 
-export interface RegionRule {
-  id: string;
-  name: string;
-  short_label: string;
-  patterns: string[];
-  max_years_early: number;
-  max_years_open: number;
-  priority_boost: number;
-  watch_note: string;
-  remote_global: boolean;
-}
-
 export interface CandidateProfile {
   candidate_summary: string;
   candidate_skills: string[];
   target_roles: string[];
 }
 
-export interface SearchRules {
-  restrict_locations: boolean;
-  regions: RegionRule[];
-  role_include_keywords: string[];
-  role_exclude_keywords: string[];
-  exclude_senior_titles: boolean;
-  senior_keywords: string[];
-  early_strong_keywords: string[];
-  early_weak_keywords: string[];
-  exclude_internships: boolean;
-  exclude_phd_required: boolean;
-  exclude_later_grad_programs: boolean;
-  top_sectors: string[];
-  excluded_employers: string[];
-}
-
-export interface SearchProfile extends CandidateProfile, SearchRules {
+export interface SearchProfile extends CandidateProfile {
   candidate_name: string;
 }
 
@@ -197,6 +169,7 @@ export interface AllSettings {
   search_profile: SearchProfile;
   llm_config: LlmConfig;
   schedule_config: ScheduleConfig;
+  scan_filters: ScanFilters;
 }
 
 export interface ScanStatus {
@@ -205,6 +178,24 @@ export interface ScanStatus {
   phase: string;
   message: string;
   started_at: string | null;
+}
+
+export interface SourceSettings {
+  enabled: boolean;
+  learn_boards: boolean;
+  connected: boolean;
+  environment: boolean;
+}
+
+export interface ScanFilters {
+  roles: string[];
+  location: string;
+  experience: "graduate" | "entry_level" | "experienced" | "any";
+  min_annual_pay: number | null;
+  currency: "AUD" | "USD" | "GBP" | "EUR" | "CAD" | "NZD" | "SGD" | "INR" | null;
+  include_unknown_pay: boolean;
+  include_related_titles: boolean;
+  include_unknown_experience: boolean;
 }
 
 export interface ScanRun {
@@ -219,9 +210,34 @@ export interface ScanRun {
   flagged_jobs: number;
   error_count: number;
   summary: {
+    filters?: Omit<ScanFilters, "experience"> & { experience: ScanFilters["experience"] | "default" };
     dry_run?: boolean;
     mark_seen_only?: boolean;
+    boards?: number;
+    sources?: Array<{name: string; count: number | null; complete: boolean}>;
+    discovered?: string[];
+    exchange_rate_date?: string | null;
+    counts?: {
+      postings: number;
+      role: number;
+      location: number;
+      closed: number;
+      seen: number;
+      duplicates?: number;
+      summary_only?: number;
+      avoided?: number;
+      experience: number;
+      pay: number;
+    };
+    applied_matches?: Array<{
+      company: string;
+      role: string;
+      location: string;
+      link: string;
+      basis: "posting" | "employer_title_city";
+    }>;
     flagged_job_items?: Array<{
+      source?: string;
       priority: Priority;
       company: string;
       role: string;

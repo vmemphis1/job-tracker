@@ -24,8 +24,6 @@ export function AddJobModal({ open, defaultTarget, onClose, onCreated }: Props) 
   const [source, setSource] = useState("Manual");
   const [link, setLink] = useState("");
   const [status, setStatus] = useState("Not started");
-  const [whyFits, setWhyFits] = useState("");
-  const [watchOuts, setWatchOuts] = useState("");
 
   const [jsonText, setJsonText] = useState("");
   const [saving, setSaving] = useState(false);
@@ -64,8 +62,6 @@ export function AddJobModal({ open, defaultTarget, onClose, onCreated }: Props) 
         source,
         link,
         status,
-        why_fits: whyFits,
-        watch_outs: watchOuts,
       });
       onCreated(created);
       onClose();
@@ -78,8 +74,6 @@ export function AddJobModal({ open, defaultTarget, onClose, onCreated }: Props) 
       setSource("Manual");
       setRole("");
       setLink("");
-      setWhyFits("");
-      setWatchOuts("");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create job");
     } finally {
@@ -227,24 +221,6 @@ export function AddJobModal({ open, defaultTarget, onClose, onCreated }: Props) 
                     value={link}
                     onChange={(e) => setLink(e.target.value)}
                     placeholder="https://..."
-                    className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Why it fits</label>
-                  <textarea
-                    rows={2}
-                    value={whyFits}
-                    onChange={(e) => setWhyFits(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Watch-outs</label>
-                  <textarea
-                    rows={2}
-                    value={watchOuts}
-                    onChange={(e) => setWatchOuts(e.target.value)}
                     className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
                   />
                 </div>

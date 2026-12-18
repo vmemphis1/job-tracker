@@ -6,10 +6,22 @@ from typing import Any
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 
 from app.database import db_session, local_today_iso
+from app.job_locations import suggest_locations
 from app.schemas import ScanRunOut, ScanTriggerRequest
 from app.services.scheduler import scan_manager
+from app.services.occupations import suggest_roles
 
 router = APIRouter(prefix="/api/scans", tags=["scans"])
+
+
+@router.get("/occupations")
+def occupations(q: str = Query(default="", max_length=100)) -> list[str]:
+    return suggest_roles(q)
+
+
+@router.get("/locations")
+def locations(q: str = Query(default="", max_length=160)) -> list[str]:
+    return suggest_locations(q)
 
 
 @router.get("/status")

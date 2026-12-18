@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from calendar import monthrange
 from datetime import date
-from typing import Any, Literal
-from pydantic import BaseModel, Field, computed_field
+from typing import Annotated, Any, Literal, Self
+from pydantic import BaseModel, Field, StringConstraints, computed_field, field_validator, model_validator
 
 from app.job_locations import JobLocation, parse_job_locations
 
@@ -218,6 +218,7 @@ class CompanyUpdate(BaseModel):
 
 
 class CompanyOut(CompanyBase):
+    ats: AtsType | Literal["amazon", "atlassian", "virgin", "workday"]
     targeted: bool = False
     id: int
     last_scanned_at: str | None = None
@@ -239,41 +240,13 @@ class EmployerPreferenceUpdate(BaseModel):
 
 
 # ------------------------------------------------------------------ Settings & Profile
-class RegionRule(BaseModel):
-    id: str
-    name: str
-    short_label: str
-    patterns: list[str] = Field(default_factory=list)
-    max_years_early: int = 2
-    max_years_open: int = 1
-    priority_boost: int = 0
-    watch_note: str = ""
-    remote_global: bool = False
-
-
 class CandidateProfile(BaseModel):
     candidate_summary: str = ""
     candidate_skills: list[str] = Field(default_factory=list)
     target_roles: list[str] = Field(default_factory=list)
 
 
-class SearchRules(BaseModel):
-    restrict_locations: bool = False
-    regions: list[RegionRule] = Field(default_factory=list)
-    role_include_keywords: list[str] = Field(default_factory=list)
-    role_exclude_keywords: list[str] = Field(default_factory=list)
-    exclude_senior_titles: bool = True
-    senior_keywords: list[str] = Field(default_factory=list)
-    early_strong_keywords: list[str] = Field(default_factory=list)
-    early_weak_keywords: list[str] = Field(default_factory=list)
-    exclude_internships: bool = True
-    exclude_phd_required: bool = True
-    exclude_later_grad_programs: bool = True
-    top_sectors: list[str] = Field(default_factory=list)
-    excluded_employers: list[str] = Field(default_factory=list)
-
-
-class SearchProfile(CandidateProfile, SearchRules):
+class SearchProfile(CandidateProfile):
     candidate_name: str = ""
 
 
@@ -301,15 +274,42 @@ class ScheduleConfig(BaseModel):
     auto_assess_ai: bool = False
 
 
+class ScanFilters(BaseModel):
+    roles: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]] = Field(
+        default_factory=list, max_length=20,
+    )
+    location: str = Field(default="", max_length=160)
+    experience: Literal["graduate", "entry_level", "experienced", "any"] = "any"
+    min_annual_pay: int | None = Field(default=None, ge=1, le=100_000_000)
+    currency: Literal["AUD", "USD", "GBP", "EUR", "CAD", "NZD", "SGD", "INR"] | None = None
+    include_unknown_pay: bool = True
+    include_related_titles: bool = False
+    include_unknown_experience: bool = False
+
+    @field_validator("experience", mode="before")
+    @classmethod
+    def normalize_legacy_experience(cls, value: str) -> str:
+        return "any" if value == "default" else value
+
+    @model_validator(mode="after")
+    def require_currency_for_minimum_pay(self) -> Self:
+        if self.min_annual_pay is not None and self.currency is None:
+            raise ValueError("Choose a currency for the minimum annual pay.")
+        return self
+
+
 class AllSettings(BaseModel):
     search_profile: SearchProfile
     llm_config: LlmConfig
     schedule_config: ScheduleConfig
+    scan_filters: ScanFilters
 
 
 # ------------------------------------------------------------------ Scans
 class ScanTriggerRequest(BaseModel):
     title_query: str = Field(default="", max_length=160)
+    filters: ScanFilters | None = None
+    save_filters: bool = False
     include_jobs: bool = True
     include_phd: bool = False
     dry_run: bool = False

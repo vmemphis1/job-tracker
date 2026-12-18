@@ -10,7 +10,7 @@ from typing import Iterator
 
 from app import secret_store
 from app.config import DB_PATH, STARTER_COMPANIES_PATH
-from app.schemas import AllSettings, LlmConfig, ScheduleConfig, SearchProfile
+from app.schemas import AllSettings, LlmConfig, ScanFilters, ScheduleConfig, SearchProfile
 from app.seed_data import default_llm_config, default_schedule_config, default_search_profile
 
 
@@ -204,6 +204,7 @@ def init_db(db_path: Path | None = None, seed_companies: bool = True) -> None:
     with db_session(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
         for table, column, definition in (
+            ("jobs", "detail_loaded", "INTEGER NOT NULL DEFAULT 0"),
             ("watchlist_items", "closes_date", "TEXT NOT NULL DEFAULT ''"),
             ("watchlist_items", "confirmed_open_date", "TEXT"),
             ("watchlist_items", "previous_open_date", "TEXT"),
@@ -227,11 +228,12 @@ def init_db(db_path: Path | None = None, seed_companies: bool = True) -> None:
                     (key, json.dumps(val), now),
                 )
 
-        # Seed starter company list only on first-time empty DB
+        # Add only newly introduced sources on upgrade. Never restore removed boards or overwrite preferences.
         if seed_companies and STARTER_COMPANIES_PATH.exists():
             count = conn.execute("SELECT COUNT(*) AS c FROM companies").fetchone()["c"]
             seeded_flag = conn.execute("SELECT 1 FROM settings WHERE key = '_companies_seeded'").fetchone()
-            if count == 0 and not seeded_flag:
+            version = load_setting(conn, "_board_catalog").get("version", 1 if count or seeded_flag else 0)
+            if version < 2:
                 companies = json.loads(STARTER_COMPANIES_PATH.read_text(encoding="utf-8"))
                 conn.executemany(
                     """
@@ -240,13 +242,14 @@ def init_db(db_path: Path | None = None, seed_companies: bool = True) -> None:
                     """,
                     [
                         (c["name"], c["ats"], c["token"], c.get("sector", "Product / tech"), now, now)
-                        for c in companies
+                        for c in companies if c.get("version", 1) > version
                     ],
                 )
                 conn.execute(
                     "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('_companies_seeded', 'true', ?)",
                     (now,),
                 )
+                save_setting(conn, "_board_catalog", {"version": 2})
 
         if not load_setting(conn, "_employer_preferences_migrated"):
             conn.execute(
@@ -329,6 +332,10 @@ def public_llm_config(config: LlmConfig) -> LlmConfig:
     return config.model_copy(update={"api_key": "", "has_api_key": bool(config.api_key), "clear_api_key": False})
 
 
+def load_scan_filters(conn: sqlite3.Connection) -> ScanFilters:
+    return ScanFilters.model_validate(load_setting(conn, "scan_filters"))
+
+
 def get_all_settings(conn: sqlite3.Connection) -> AllSettings:
     sp_raw = load_setting(conn, "search_profile")
     sch_raw = load_setting(conn, "schedule_config")
@@ -336,4 +343,15 @@ def get_all_settings(conn: sqlite3.Connection) -> AllSettings:
     sp = SearchProfile.model_validate(sp_raw) if sp_raw else default_search_profile()
     llm = load_llm_config(conn)
     sch = ScheduleConfig.model_validate(sch_raw) if sch_raw else default_schedule_config()
-    return AllSettings(search_profile=sp, llm_config=llm, schedule_config=sch)
+    return AllSettings(search_profile=sp, llm_config=llm, schedule_config=sch, scan_filters=load_scan_filters(conn))
+
+
+def adzuna_credentials(conn: sqlite3.Connection) -> tuple[str, str] | None:
+    env_id, env_key = os.getenv("ADZUNA_APP_ID"), os.getenv("ADZUNA_APP_KEY")
+    if env_id and env_key:
+        return env_id, env_key
+    stored = load_setting(conn, "adzuna")
+    if not stored.get("app_id"):
+        return None
+    key = stored.get("app_key") or secret_store.get_key("adzuna-key")
+    return (stored["app_id"], key) if key else None

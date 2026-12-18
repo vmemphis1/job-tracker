@@ -6,11 +6,18 @@ import threading
 from datetime import datetime
 from typing import Any
 
-from app.database import db_session, get_all_settings, local_today_iso, scan_companies, utc_now_iso
-from app.schemas import ScanTriggerRequest
-from app.services.lifecycle import NEW_FINDS, archive_withdrawn, sync_job_lifecycle
+from app.database import (
+    adzuna_credentials, db_session, employer_key, get_all_settings, load_scan_filters,
+    load_setting, local_today_iso, save_setting, scan_companies, utc_now_iso,
+)
+from app.schemas import ScanFilters, ScanTriggerRequest
+from app.services.lifecycle import (
+    APPLIED_DEADLINE_PROTECTED_STATUSES, NEW_FINDS, OPEN_POSTINGS, archive_withdrawn,
+    refresh_job_details, sync_job_lifecycle,
+)
 from app.services.llm_service import assess_job_with_llm
-from app.services.scanner import scan_job_boards
+from app.services.scanner import scan_job_boards, verified_boards
+from app.services.discovery import sources
 
 
 class ScanManager:
@@ -49,6 +56,10 @@ class ScanManager:
                     ),
                 )
                 run_id = int(cur.lastrowid)
+                filters = req.filters if req.filters is not None else load_scan_filters(conn)
+                if req.save_filters and req.filters is not None and not req.dry_run and not req.mark_seen_only:
+                    save_setting(conn, "scan_filters", filters.model_dump())
+                req = req.model_copy(update={"filters": filters})
 
             self.state.update({
                 "is_running": True,
@@ -86,15 +97,33 @@ class ScanManager:
         flagged_jobs_count = 0
         error_count = 0
         status = "completed"
+        discovered = []
 
         try:
             with db_session() as conn:
                 settings = get_all_settings(conn)
                 companies = scan_companies(conn)
+                preferences = dict(conn.execute("SELECT name_key, preference FROM employer_preferences"))
+                registered = {tuple(row) for row in conn.execute("SELECT ats, token FROM companies")}
+                config = load_setting(conn, "sources")
+                credentials = adzuna_credentials(conn) if config.get("enabled", True) else None
+                saved_jobs = [dict(r) for r in conn.execute(
+                    f"""SELECT dedupe_key, link, company, role, location, posted_date,
+                        ({OPEN_POSTINGS} AND detail_loaded=0) AS refresh_detail
+                        FROM jobs WHERE bucket!='archived'"""
+                )]
                 known_job_keys = {r["key"] for r in conn.execute("SELECT key FROM seen_keys WHERE kind='job'").fetchall()}
                 known_job_keys |= {
                     r["dedupe_key"] for r in conn.execute("SELECT dedupe_key FROM jobs WHERE dedupe_key IS NOT NULL").fetchall()
                 }
+                applications = [
+                    dict(row) for row in conn.execute(
+                        "SELECT dedupe_key, link, status, applied_at, company, role, location FROM jobs "
+                        "WHERE bucket='tracked' AND status IN ({})".format(
+                            ",".join("?" for _ in APPLIED_DEADLINE_PROTECTED_STATUSES)
+                        ), APPLIED_DEADLINE_PROTECTED_STATUSES,
+                    )
+                ]
                 review_keys = {
                     r["dedupe_key"] for r in conn.execute(
                         f"SELECT dedupe_key FROM jobs WHERE {NEW_FINDS} AND dedupe_key IS NOT NULL"
@@ -104,23 +133,43 @@ class ScanManager:
             # ---- Job boards scan
             job_result: dict[str, Any] | None = None
             if req.include_jobs:
-                self._set_phase("jobs", f"Scanning {len(companies)} employer job boards...")
+                filters = req.filters or settings.scan_filters
+                feeds = sources(filters, credentials) if config.get("enabled", True) else []
+                self._set_phase("jobs", f"Checking {len(companies)} employer boards and {len(feeds)} other sources...")
                 job_result = scan_job_boards(
-                    companies=companies,
-                    profile=settings.search_profile,
+                    companies=[*companies, *feeds],
+                    preferences=preferences,
+                    saved_jobs=saved_jobs,
                     known_keys=known_job_keys,
                     mark_seen_only=req.mark_seen_only,
                     title_query=req.title_query,
                     review_keys=review_keys,
+                    applications=applications,
+                    filters=filters,
                 )
+                if filters != ScanFilters():
+                    summary["filters"] = filters.model_dump()
                 total_scanned += job_result["total_matched"]
                 new_seen += job_result["new_count"]
                 flagged_jobs_count = len(job_result["flagged"])
                 error_count += len(job_result["errors"])
                 summary["job_errors"] = job_result["errors"]
+                counts = job_result["counts"]
+                summary["counts"] = counts
+                summary["applied_matches"] = job_result["applied_matches"]
+                summary["boards"] = sum(stat["error"] is None for stat in job_result["company_stats"])
+                summary["sources"] = job_result["sources"]
+                if job_result["exchange_rates"] is not None:
+                    summary["exchange_rate_date"] = job_result["exchange_rates"].get("date")
+                if config.get("learn_boards", True) and not (req.dry_run or req.mark_seen_only) and job_result["candidates_to_verify"]:
+                    self._set_phase("jobs", "Verifying new employer boards...")
+                    discovered = verified_boards(job_result["candidates_to_verify"], registered)
                 log_lines.append(
-                    f"Job boards: scanned {job_result['total_matched']} matching postings across {len(companies)} employers; "
-                    f"{job_result['new_count']} new; {flagged_jobs_count} flagged; {len(job_result['errors'])} errors."
+                    f"{counts['postings']:,} postings from {summary['boards']} boards. "
+                    f"{total_scanned} matched role and location. "
+                    f"{counts['seen']} previously seen, {len(summary['applied_matches'])} in Applications, "
+                    f"{counts['experience']} excluded by experience, {counts['pay']} excluded by pay. "
+                    f"{flagged_jobs_count} selected."
                 )
 
                 # Optional AI enrichment on newly flagged jobs
@@ -150,6 +199,7 @@ class ScanManager:
                         "location": item["location"],
                         "region": item["region"],
                         "link": item["link"],
+                        "source": item["source"],
                     })
                     log_lines.append(f"  [{item['priority']}] {item['company']}: {item['role']} ({item['location']})")
 
@@ -162,6 +212,7 @@ class ScanManager:
                     if job_result:
                         if not req.mark_seen_only:
                             archive_withdrawn(conn, job_result["live_boards"], now)
+                            refresh_job_details(conn, job_result["refreshed"], now)
                         for stat in job_result["company_stats"]:
                             conn.execute(
                                 "UPDATE companies SET last_scanned_at=?, last_job_count=?, last_error=?, updated_at=? WHERE id=?",
@@ -173,17 +224,32 @@ class ScanManager:
                                 ((key, today) for key in job_result["all_keys"]),
                             )
                         enabled = {company["id"]: company["targeted"] for company in scan_companies(conn)}
-                        for item in job_result["flagged"]:
-                            if item["company_id"] not in enabled:
+                        preferences = dict(conn.execute("SELECT name_key, preference FROM employer_preferences"))
+                        summary["discovered"] = []
+                        for board in discovered:
+                            if preferences.get(employer_key(board["name"])) == "avoid":
                                 continue
-                            bucket = "tracked" if enabled[item["company_id"]] else "new_find"
+                            inserted = conn.execute(
+                                """INSERT OR IGNORE INTO companies (name, ats, token, sector, enabled, created_at, updated_at)
+                                   VALUES (?, ?, ?, '', 1, ?, ?)""",
+                                (board["name"], board["ats"], board["token"], now, now),
+                            )
+                            if inserted.rowcount:
+                                summary["discovered"].append(board["name"])
+                        for item in job_result["flagged"]:
+                            preference = preferences.get(employer_key(item["company"]))
+                            from_feed = isinstance(item["company_id"], str)
+                            if preference == "avoid" or (not from_feed and item["company_id"] not in enabled):
+                                continue
+                            targeted = preference == "favourite" if from_feed else enabled[item["company_id"]]
+                            bucket = "tracked" if targeted else "new_find"
                             conn.execute(
                                 """
                                 INSERT INTO jobs (
                                     bucket, dedupe_key, priority, fit, company, role, location, region, track,
                                     level, why_fits, watch_outs, pay, posted_date, closes_date, found_date,
-                                    source, link, status, notes, years_required, description, created_at, updated_at
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    source, link, status, notes, years_required, description, detail_loaded, created_at, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 ON CONFLICT(dedupe_key) DO UPDATE SET bucket='tracked', updated_at=excluded.updated_at
                                 WHERE jobs.bucket='new_find' AND jobs.status='Not started' AND excluded.bucket='tracked'
                                 """,
@@ -193,7 +259,7 @@ class ScanManager:
                                     item["track"], item["level"], item["why_fits"], item["watch_outs"],
                                     item["pay"], item["posted_date"], item["closes_date"], item["found_date"],
                                     item["source"], item["link"], item["status"], item["notes"],
-                                    item["years_required"], item["description"], now, now,
+                                    item["years_required"], item["description"], item["detail_loaded"], now, now,
                                 ),
                             )
                             conn.execute(

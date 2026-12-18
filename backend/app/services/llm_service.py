@@ -92,6 +92,20 @@ def _call_llm(config: LlmConfig, system_prompt: str, user_prompt: str) -> str:
             }
             # The key goes in a header, not the URL, so it never appears in error messages or logs.
             resp = client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
+            if resp.status_code == 403:
+                # Never forward the URL, key, or raw provider response to the UI.
+                reason = resp.text.casefold()
+                if "leaked" in reason:
+                    hint = "Google flagged this key as leaked. Replace it in Google AI Studio."
+                elif "service_disabled" in reason or "has not been used" in reason:
+                    hint = "Enable the Generative Language API for the key’s Google Cloud project."
+                elif "verification" in reason or "billing" in reason:
+                    hint = "Check project verification and billing in Google AI Studio."
+                elif "api_key_" in reason:
+                    hint = "Check the key’s application and API restrictions for server-side Gemini requests."
+                else:
+                    hint = "Check the key’s project permissions and access to the selected model in Google AI Studio."
+                raise ValueError(f"Gemini denied access (403). {hint}")
             resp.raise_for_status()
             data = resp.json()
             candidates = data.get("candidates") or []
@@ -124,7 +138,7 @@ def assess_job_with_llm(
         f"- Location / Region: {job.get('location')} ({job.get('region')})\n"
         f"- Level: {job.get('level')}\n"
         f"- Pay: {job.get('pay') or 'Not stated'}\n"
-        f"- Description excerpt:\n{(job.get('description') or job.get('why_fits') or 'No description fetched.')[:3500]}"
+        f"- Job description:\n{(job.get('description') or job.get('why_fits') or 'No description fetched.')[:30000]}"
     )
     raw = _call_llm(config, system_prompt, user_prompt)
     parsed = _extract_json(raw)

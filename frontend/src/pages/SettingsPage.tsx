@@ -3,34 +3,24 @@ import {
   CheckCircle2,
   Download,
   FlaskConical,
+  Globe,
   Loader2,
-  MapPin,
-  Plus,
   RotateCcw,
   Save,
-  SlidersHorizontal,
   Sparkles,
-  Trash2,
 } from "lucide-react";
 import { api } from "../api";
+import { SourceSettingsForm } from "../components/SourceSettingsForm";
 import { CandidateProfileForm } from "../components/CandidateProfileForm";
-import type { AllSettings, LlmConfig, RegionRule, SearchProfile } from "../types";
+import type { AllSettings, CandidateProfile, LlmConfig } from "../types";
 
 interface Props {
   onSettingsUpdated: () => void;
 }
 
-function linesToList(text: string): string[] {
-  return text.split(/[\n,]/);
-}
-
-function listToLines(items: string[]): string {
-  return items.join(",");
-}
-
 export function SettingsPage({ onSettingsUpdated }: Props) {
   const [settings, setSettings] = useState<AllSettings | null>(null);
-  const [tab, setTab] = useState<"rules" | "ai" | "listings">("rules");
+  const [tab, setTab] = useState<"ai" | "listings" | "sources">("listings");
   const [saving, setSaving] = useState(false);
   const [testingLlm, setTestingLlm] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -51,7 +41,7 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
   const profile = settings.search_profile;
   const llm = settings.llm_config;
 
-  const setProfile = (patch: Partial<SearchProfile>) => {
+  const setProfile = (patch: Partial<CandidateProfile>) => {
     setSettings((prev) =>
       prev ? { ...prev, search_profile: { ...prev.search_profile, ...patch } } : prev
     );
@@ -61,45 +51,6 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
     setSettings((prev) =>
       prev ? { ...prev, llm_config: { ...prev.llm_config, ...patch } } : prev
     );
-  };
-
-  const saveSearchRules = async () => {
-    setSaving(true);
-    setError(null);
-    setMessage(null);
-    try {
-      const clean = (values: string[]) => values.map(s => s.trim()).filter(Boolean);
-      const { candidate_summary, candidate_skills, target_roles, candidate_name, ...rules } = profile;
-      await api.updateSearchRules({
-        ...rules,
-        role_include_keywords: clean(rules.role_include_keywords),
-        role_exclude_keywords: clean(rules.role_exclude_keywords),
-        regions: rules.regions.map(r => ({ ...r, patterns: clean(r.patterns) })),
-      });
-      setMessage("Matching rules saved.");
-      onSettingsUpdated();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save matching rules.");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const resetSearchRules = async () => {
-    if (!window.confirm("Reset matching rules to starter defaults?")) return;
-    setSaving(true);
-    setError(null);
-    setMessage(null);
-    try {
-      const fresh = await api.resetSearchRules();
-      setProfile(fresh);
-      setMessage("Matching rules reset to defaults.");
-      onSettingsUpdated();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reset matching rules.");
-    } finally {
-      setSaving(false);
-    }
   };
 
   const resetListings = async () => {
@@ -150,38 +101,9 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
     }
   };
 
-  const updateRegion = (idx: number, patch: Partial<RegionRule>) => {
-    const next = profile.regions.map((r, i) => (i === idx ? { ...r, ...patch } : r));
-    setProfile({ regions: next });
-  };
-
-  const addRegion = () => {
-    const id = `region_${Date.now()}`;
-    setProfile({
-      regions: [
-        ...profile.regions,
-        {
-          id,
-          name: "New Region",
-          short_label: "New",
-          patterns: [],
-          max_years_early: 2,
-          max_years_open: 1,
-          priority_boost: 0,
-          watch_note: "",
-          remote_global: false,
-        },
-      ],
-    });
-  };
-
-  const removeRegion = (idx: number) => {
-    setProfile({ regions: profile.regions.filter((_, i) => i !== idx) });
-  };
-
   const tabs = [
-    { id: "rules" as const, label: "Regions & Rules", icon: SlidersHorizontal },
     { id: "listings" as const, label: "Job Listings", icon: RotateCcw },
+    { id: "sources" as const, label: "Sources", icon: Globe },
     { id: "ai" as const, label: "AI (Optional)", icon: Sparkles },
   ];
 
@@ -220,6 +142,8 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
         </div>
       )}
 
+      {tab === "sources" && <SourceSettingsForm />}
+
       {tab === "listings" && (
         <section className="sheet max-w-3xl space-y-4 p-6">
           <h2>Job Listings</h2>
@@ -233,112 +157,6 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
             </a>
           </div>
         </section>
-      )}
-
-      {/* Regions & Filter Rules */}
-      {tab === "rules" && (
-        <div className="space-y-5 max-w-4xl">
-          {/* Regions */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold text-slate-900">Target Regions</h2>
-              <button
-                onClick={addRegion}
-                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              >
-                <Plus className="h-3.5 w-3.5" /> Add Region
-              </button>
-            </div>
-            <label className="flex gap-2 text-sm">
-              <input type="checkbox" checked={profile.restrict_locations}
-                onChange={e => setProfile({ restrict_locations: e.target.checked })}/>
-              Limit scans to these regions
-            </label>
-            <details open={profile.restrict_locations}>
-              <summary>Manage region rules</summary>
-              <div className="space-y-3">
-                {profile.regions.map((reg, idx) => (
-                  <div key={reg.id} className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-3">
-                    <div className="flex flex-wrap items-center gap-3">
-                      <MapPin className="h-4 w-4 text-blue-600 shrink-0" />
-                      <input
-                        aria-label="Region name"
-                        value={reg.name}
-                        onChange={(e) => updateRegion(idx, { name: e.target.value, short_label: e.target.value })}
-                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-sm font-semibold text-slate-900"
-                      />
-                      <button
-                        aria-label={`Remove region ${reg.name}`}
-                        onClick={() => removeRegion(idx)}
-                        className="ml-auto rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    </div>
-                    {!reg.remote_global && (
-                      <div>
-                        <label htmlFor={`region-keywords-${reg.id}`} className="block text-[11px] font-medium text-slate-500 mb-1">
-                          Location keywords
-                        </label>
-                        <textarea
-                          id={`region-keywords-${reg.id}`}
-                          rows={2}
-                          value={listToLines(reg.patterns)}
-                          onChange={(e) => updateRegion(idx, { patterns: linesToList(e.target.value) })}
-                          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs"
-                        />
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </details>
-          </div>
-
-          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs space-y-4">
-            <h2 className="text-base font-semibold text-slate-900">Role Keywords</h2>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Role Include Keywords
-              </label>
-              <textarea
-                rows={3}
-                value={listToLines(profile.role_include_keywords)}
-                onChange={(e) => setProfile({ role_include_keywords: linesToList(e.target.value) })}
-                className="w-full rounded-xl border border-slate-200 p-3 font-mono text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Role Exclude Keywords
-              </label>
-              <textarea
-                rows={3}
-                value={listToLines(profile.role_exclude_keywords)}
-                onChange={(e) => setProfile({ role_exclude_keywords: linesToList(e.target.value) })}
-                className="w-full rounded-xl border border-slate-200 p-3 font-mono text-xs"
-              />
-            </div>
-
-            <div className="flex items-center justify-between pt-2">
-              <button
-                onClick={resetSearchRules}
-                disabled={saving}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
-              >
-                <RotateCcw className="h-3.5 w-3.5" /> Reset Defaults
-              </button>
-              <button
-                onClick={saveSearchRules}
-                disabled={saving}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-              >
-                <Save className="h-3.5 w-3.5" /> Save Filter Rules
-              </button>
-            </div>
-          </div>
-        </div>
       )}
 
       {tab === "ai" && (

@@ -1,3 +1,4 @@
+import { AdzunaLink } from "../components/AdzunaLink";
 import React, { useEffect, useState } from "react";
 import {
   Calendar,
@@ -144,7 +145,7 @@ export function JobDrawer({ job, llmEnabled, onClose, onUpdated, onDeleted }: Pr
               <span className="text-xs font-medium uppercase tracking-wide text-slate-500">
                 {drawerLabel}
               </span>
-              {job.source && <span className="text-xs text-slate-400">· {job.source}</span>}
+              {job.source === "Adzuna" ? <AdzunaLink link={job.link} /> : job.source && <span className="text-xs text-slate-400">· {job.source}</span>}
             </div>
             <h2 className="mt-1 truncate text-lg font-semibold text-slate-900">{form.role || job.role}</h2>
             <p className="text-sm font-medium text-slate-600">{form.company || job.company}</p>
@@ -215,6 +216,14 @@ export function JobDrawer({ job, llmEnabled, onClose, onUpdated, onDeleted }: Pr
               )}
             </div>
           </div>
+
+          {llmEnabled && form.fit != null && (
+            <section className="space-y-1 border-l-2 border-slate-300 pl-3 text-sm">
+              <h3 className="font-semibold">Fit assessment · {form.fit}/5</h3>
+              {form.why_fits && <p>{form.why_fits}</p>}
+              {form.watch_outs && <p>{form.watch_outs}</p>}
+            </section>
+          )}
 
           {/* Core pipeline fields */}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-2">

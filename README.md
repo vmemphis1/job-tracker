@@ -2,7 +2,7 @@
 
 **A local-first workspace for automated job discovery, daily triage, and application tracking.**
 
-Job Tracker replaces brittle job-search spreadsheets and manual career-page checking with a single fast web app running entirely on your machine. It polls **130+ public employer ATS boards** (Greenhouse, Lever, Ashby, and SmartRecruiters) against your own regions, role keywords, and experience thresholds, surfaces newly matched openings each day, automatically cleans up expired unapplied listings, and lets you track your applications. It stores your data in SQLite and supports `.xlsx` Excel import and export.
+Job Tracker checks public employer boards for openings, removes expired listings and tracks your applications. It runs locally, stores your data in SQLite and supports Excel import and export.
 
 > **100% local & private** — no accounts, no cloud database, no tracking. Everything lives in `data/job_tracker.db` on your disk.
 
@@ -14,8 +14,8 @@ Job Tracker replaces brittle job-search spreadsheets and manual career-page chec
 
 Most job trackers are passive CRUD tables—you still have to find roles manually, copy links into a spreadsheet, remember which postings you already checked, and prune expired ads by hand. Job Tracker automates the discovery loop and keeps active applications separate from open listings:
 
-1. **Automated ATS Discovery (`New Finds`)**: Scans your curated list of Greenhouse, Lever, Ashby, and SmartRecruiters boards on demand or on a recurring local schedule. Postings are filtered by region, title keywords, seniority, experience asks (`N+ years`), and employer exclusions, then deduplicated against `seen_keys` so you never review the same posting twice.
-2. Scans check the registered job boards and skip employers marked **Avoid**. Matches from favourites go straight to **Job Listings**. Other finds stay in **New Finds** until you choose **Add to Listings**. **Settings → Job Listings** can move open listings back to the review queue.
+1. **Automated discovery** checks public career sites and job boards on demand or on a local schedule. Scans use the filters you set on the Scans page.
+2. Scans skip employers marked **Avoid**. Matches from favourites go straight to **Job Listings**. Other finds stay in **New Finds** until you select **Add**. Resetting Job Listings clears both lists and the seen cache while preserving applications.
 3. Marking a listing as **Applied** or setting an active status such as **Shortlisted** moves it into **Applications**, where you can update stages and apply bulk actions. Rejected applications are hidden by default.
 4. **Future Intakes (`Watchlist`)**: Track upcoming graduate cohorts, internships, or EOI portals before they open, then promote them into **Job Listings** in one click when applications go live.
 
@@ -37,7 +37,7 @@ Click a role to open the **Job Inspector**, edit details such as its closing dat
 
 ![Job Listings View](docs/screenshots/job-listings.png)
 
-**New Finds** highlights only today's newly matched roles from your ATS scanner so you can triage fresh postings in seconds or trigger a live scan directly from the header or sidebar.
+**New Finds** holds discoveries until you add them to Job Listings, skip them or the posting closes.
 
 ![New Finds Daily Triage View](docs/screenshots/new-finds.png)
 
@@ -47,13 +47,33 @@ Use **Run Scan** on the **Scans** page to check employer boards. You can also se
 
 ![Scans and Automatic Schedule](docs/screenshots/scans.png)
 
-Use **Settings → Regions & Rules** to edit scan filters.
+Set optional role, experience, location, and pay filters on **Scans**. **Run Scan** saves the filters and starts a scan. **Save Filters** updates the filters used by the sidebar and automatic schedule without starting a scan.
 
-- **Target Regions** lets you limit scans to selected regions and edit their location keywords.
-- **Role Keywords** lets you include or exclude roles by title.
+Scans read the full ad from the board or a supported employer page before checking experience, graduate streams and pay. When only a summary is available, Run History shows how many matches used summaries. Later scans retry incomplete open listings without changing your applications.
+
+Choose a suggested occupation or enter a custom role. Press Enter to add another role or location. Paste roles on separate lines or separated by commas. Separate locations with new lines or semicolons so that `London, UK` stays together. A match needs one of the roles, one of the locations and every other active filter. Leave a field blank to search without that restriction.
+
+- **Roles** includes equivalent titles. **Include related job titles** adds specialisations and nearby roles, such as structural engineering for civil engineers. Graduate programs can also match a discipline listed in their department or available description.
+- **Graduate** looks for a graduate signal in the job title, employer metadata, description or directory category. **Graduate or entry-level** also allows signals such as newly qualified, beginning teacher and junior, or a stated requirement of two years or less. Both exclude clear requirements above two years. **Include unclear experience requirements** admits postings with no clear level. Roles rejected by these filters can qualify in a later scan.
+- **Locations** suggests cities with their countries, country names and Remote. Free text is also accepted.
+- **Minimum annual pay** compares the top of the advertised range with your minimum. Foreign salaries use approximate [ECB reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html), refreshed on demand every 24 hours. Run History shows the rate date. If a refresh fails, scans reuse the last successful rates. Without cached rates, the unclear pay option applies. Job details keep the original advertised amount.
+- **AI Assess Fit** is available in job details if you enable AI. Profile information is used for assessment after discovery. Search and occupation suggestions work without an AI provider.
+
+Run History shows the number of postings checked, the number matching role and location, and the number selected after deduplication, experience and pay checks. Expand **Already in Applications** to see matching posting IDs or links. For active applications saved outside the board, a matching employer, title and city also count unless the posting date is later than the application. These matches stay out of New Finds.
+
+### Search coverage
+
+**Settings → Sources** controls additional public sources and automatic discovery of employer boards. Public sources work without credentials. These include Queensland Smart Jobs, SA Health, the Tasmanian Government, Monash University and CPB Contractors through PageUp, ANZ and EY through SuccessFactors, and the [Simplify](https://github.com/SimplifyJobs/New-Grad-Positions), [SearchTern](https://github.com/KSaifStack/SearchTern-Listings) and [Workopia](https://github.com/workopia/Australia-Graduate-Jobs) directories. Australian sources run for Australian or unrestricted searches and when the country is unclear. Queensland Smart Jobs searches by keyword with a budget of 12 pages or one page per term, whichever is larger.
+
+Scans can verify up to five additional employer boards per run. A recognised Greenhouse, Lever, Ashby or SmartRecruiters link must point to a job returned by that employer’s public board. Verified boards are saved for future scans. **Employers** continues to show only your favourites and avoided employers. Matching favourites go to Job Listings and other matches go to New Finds. An avoided employer is skipped.
+
+**Adzuna** is optional. [Register for API credentials](https://developer.adzuna.com/signup) and enter both values under **Settings → Sources**. With credentials configured and additional sources enabled, scans send search terms to the [Adzuna Jobs API](https://developer.adzuna.com/docs/search) for supported markets. Each term requests up to 50 recent ads per market. Unspecified locations default to Australia for Adzuna. Searches use Australia, Canada, France, Germany, India, the Netherlands, New Zealand, the UK or the US where selected. Predicted salaries are ignored. [Adzuna usage terms](https://developer.adzuna.com/docs/terms_of_service) apply.
+
+Coverage is limited to connected sources. The Amazon and Workday connectors currently cover Australian vacancies. The SEEK employer board lists jobs at SEEK itself. Scans do not search the entire SEEK marketplace. Directories and paged search results can omit live jobs and contain older ads. Only complete, successful board snapshots and known closing dates retire saved postings. Run History reports source failures.
+
+Occupation data is adapted from the Australian Bureau of Statistics [OSCA 2024 v1.0 occupation index](https://www.abs.gov.au/statistics/classifications/osca-occupation-standard-classification-australia/2024-version-1-0/data-downloads), © Commonwealth of Australia, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The offline index groups principal titles, alternatives and specialisations by occupation code. Rebuild with `python backend/scripts/build_occupations.py path/to/index.xlsx` in the backend environment. Additional recruitment terms and matching rules are maintained separately in `occupations.py` and `scan_search.py`.
+
 - **Optional AI Fit Summaries**: Works out of the box with deterministic rule-based scoring and zero API keys. Optionally connect **OpenAI**, **Anthropic**, **Google Gemini**, or any **OpenAI-compatible / local Ollama** endpoint to generate tailored *"Why it fits"*, *"Watch-outs"*, Priority, and Fit ratings against your Candidate Profile.
-
-![Settings — Target Regions and Filter Rules](docs/screenshots/settings-rules.png)
 
 ---
 
@@ -109,11 +129,12 @@ Frontend runs at **http://localhost:5173** and proxies `/api` requests to FastAP
 |---|---|---|
 | `JOB_TRACKER_DATA_DIR` | `./data` | Directory where SQLite database files are stored |
 | `JOB_TRACKER_DB_PATH` | `./data/job_tracker.db` | Override path to the SQLite database file |
+| `ADZUNA_APP_ID` and `ADZUNA_APP_KEY` | *(unset)* | Optional Adzuna credentials. Set both to override Settings → Sources. |
 | `OPENAI_API_KEY` | *(unset)* | Optional fallback API key when using OpenAI / OpenAI-compatible AI assessment |
 | `ANTHROPIC_API_KEY` | *(unset)* | Optional fallback API key when using Anthropic AI assessment |
 | `GEMINI_API_KEY` | *(unset)* | Optional fallback API key when using Google Gemini AI assessment |
 
-*(API keys can also be entered in **Settings → AI (Optional)**. They are kept in your operating system's keychain — macOS Keychain, Windows Credential Locker or the Linux Secret Service — and are never sent back to the browser. Without a keychain they fall back to the local SQLite file, which is readable only by your user.)*
+*(AI keys can also be entered in **Settings → AI (Optional)**. Adzuna and AI keys follow the same storage policy. They are kept in your operating system's keychain — macOS Keychain, Windows Credential Locker or the Linux Secret Service — and are never sent back to the browser. Without a keychain they fall back to the local SQLite file, which is readable only by your user.)*
 
 ---
 
@@ -125,7 +146,7 @@ Job Tracker runs on your machine, but other websites open in your browser can st
 - refuses any request that changes data (`POST`, `PUT`, `PATCH`, `DELETE`) from another website's origin, so a page cannot import a workbook, delete jobs or start a scan;
 - serves only files inside `frontend/dist`;
 - treats AI keys as write-only, stores them in the system keychain, and sends the Gemini key in a header rather than the URL;
-- lets the scanner contact only the Greenhouse, Lever, Ashby and SmartRecruiters APIs over HTTPS, including after redirects, and escapes board tokens in URLs;
+- restricts board requests and redirects to HTTPS on approved job sites, including the specific Workday tenants in the catalog, and escapes user-supplied board tokens in URLs.
 - accepts Excel uploads of up to 20 MB and keeps the database file readable only by your user.
 
 ---
@@ -134,7 +155,7 @@ Job Tracker runs on your machine, but other websites open in your browser can st
 
 - **Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4, Lucide Icons
 - **Backend**: FastAPI, Uvicorn, Pydantic v2, `httpx`, `openpyxl`, SQLite (WAL mode)
-- **ATS Connectors**: Public JSON endpoints for Greenhouse, Lever, Ashby, and SmartRecruiters (~134 employers pre-seeded in `backend/app/starter_companies.json`)
+- **Employer sources** include Greenhouse, Lever, Ashby, SmartRecruiters, Personio, Amazon Jobs, Atlassian, Virgin Australia and selected Workday sites. The starter catalog is in `backend/app/starter_companies.json`.
 
 ```text
 job-tracker/

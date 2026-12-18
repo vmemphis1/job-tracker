@@ -1,3 +1,4 @@
+import { AdzunaLink } from "../components/AdzunaLink";
 import { useEffect, useState } from "react";
 import { ExternalLink, Plus } from "lucide-react";
 import { api } from "../api";
@@ -377,7 +378,7 @@ export function JobsPage({
                     </a>
                   )}
                 </td>
-                <td>{job.company}</td>
+                <td>{job.company}{job.source === "Adzuna" && <div><AdzunaLink link={job.link} /></div>}</td>
                 <td title={job.location || undefined}>
                   {matchingLocations(job).map(locationLabel).filter(Boolean).join("; ") ||
                     job.location ||

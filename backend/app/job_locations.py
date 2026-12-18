@@ -19,6 +19,7 @@ class JobLocation:
     remote: bool = False
 
 COUNTRY_ALIASES = {
+    "au": "AU",
     "u.s.": "US", "u.s.a.": "US", "united states of america": "US",
     "uk": "GB", "u.k.": "GB", "great britain": "GB", "england": "GB",
     "scotland": "GB", "wales": "GB", "northern ireland": "GB",
@@ -88,6 +89,42 @@ def country_code(label: str) -> str | None:
     countries, names, _, _ = geography()
     label = label.strip()
     return names.get(place_key(label)) or (label.upper() if label.upper() in countries else None)
+
+
+@lru_cache(maxsize=512)
+def suggest_locations(query: str) -> list[str]:
+    """Suggest only choices the scan can resolve to the displayed country and city."""
+    name, _, qualifier = place_key(query.strip()).partition(",")
+    name, qualifier = name.strip(), qualifier.strip()
+    if not name:
+        return []
+    countries, aliases, _, cities = geography()
+    suggestions = []
+    if not qualifier:
+        if "remote".startswith(name):
+            suggestions.append("Remote")
+        code = country_code(name)
+        if code:
+            suggestions.append(countries[code]["name"])
+        suggestions.extend(countries[code]["name"] for key, code in aliases.items() if key.startswith(name))
+    if len(name) >= 2:
+        matches = []
+        for key, candidates in cities.items():
+            if not key.startswith(name):
+                continue
+            for city in candidates:
+                code = city["countrycode"]
+                country = countries[code]["name"]
+                if qualifier and not (place_key(country).startswith(qualifier) or country_code(qualifier) == code):
+                    continue
+                matches.append((key != name, -city["population"], city["name"], country))
+        for _, _, city, country in sorted(matches):
+            label = f"{city}, {country}"
+            if JobLocation(country=country, city=city) in parse_job_locations(label):
+                suggestions.append(label)
+            if len(set(suggestions)) >= 12:
+                break
+    return list(dict.fromkeys(suggestions))[:12]
 
 
 def with_country(location: str, country: str | None) -> str:

@@ -1,3 +1,4 @@
+import { AdzunaLink } from "../components/AdzunaLink";
 import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
@@ -12,31 +13,39 @@ import {
   Save,
   Trash2,
 } from "lucide-react";
+import { SearchTerms } from "../components/SearchTerms";
 import { api } from "../api";
+import { EXPERIENCE_LABELS, makeScanFilters, type ScanSearchFields } from "../scanSearch";
 import type { ScanRun, ScanStatus, ScheduleConfig } from "../types";
 
 interface Props {
   scanStatus: ScanStatus;
+  search: ScanSearchFields;
+  onSearchChange: (patch: Partial<ScanSearchFields>) => void;
   refreshKey: number;
   onScanStarted: () => void;
 }
 
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const CURRENCIES = ["AUD", "USD", "GBP", "EUR", "CAD", "NZD", "SGD", "INR"] as const;
+const FIELD_CLASS = "block w-full rounded border border-slate-300 bg-white px-3 py-2 text-sm";
 
-export function ScansPage({ scanStatus, refreshKey, onScanStarted }: Props) {
+export function ScansPage({ scanStatus, search, onSearchChange, refreshKey, onScanStarted }: Props) {
   const [runs, setRuns] = useState<ScanRun[]>([]);
-  const [seenJobsCount, setSeenJobsCount] = useState(0);
   const [schedule, setSchedule] = useState<ScheduleConfig | null>(null);
+  const [visibleRoles, setVisibleRoles] = useState(20);
   const [expandedId, setExpandedId] = useState<number | null>(null);
+  useEffect(() => setVisibleRoles(20), [expandedId]);
 
   const [savingSchedule, setSavingSchedule] = useState(false);
+  const [savingFilters, setSavingFilters] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = async () => {
-    const [r, s, cfg] = await Promise.all([api.listScans(30), api.getSeenStats(), api.getSettings()]);
+    const [r, cfg] = await Promise.all([api.listScans(30), api.getSettings()]);
     setRuns(r);
-    setSeenJobsCount(s.job);
     setSchedule(cfg.schedule_config);
     if (r.length > 0 && expandedId === null) setExpandedId(r[0].id);
   };
@@ -48,15 +57,34 @@ export function ScansPage({ scanStatus, refreshKey, onScanStarted }: Props) {
   const handleRun = async () => {
     setError(null);
     setMsg(null);
+    setStarting(true);
     try {
       await api.triggerScan({
         include_jobs: true,
         include_phd: false,
+        filters: makeScanFilters(search),
+        save_filters: true,
       });
+      setExpandedId(null);
       onScanStarted();
-      setMsg("Scan started in background.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not start scan");
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const handleSaveFilters = async () => {
+    setError(null);
+    setMsg(null);
+    setSavingFilters(true);
+    try {
+      await api.updateScanFilters(makeScanFilters(search));
+      setMsg("Scan filters saved.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save scan filters.");
+    } finally {
+      setSavingFilters(false);
     }
   };
 
@@ -73,7 +101,7 @@ export function ScansPage({ scanStatus, refreshKey, onScanStarted }: Props) {
   };
 
   const handleClearSeen = async () => {
-    if (!window.confirm("Clear all job seen keys? The next scan will treat all live postings as brand new.")) return;
+    if (!window.confirm("Clear the seen postings cache? The next scan can rediscover roles that match your filters.")) return;
     await api.clearSeenKeys("job");
     await load();
   };
@@ -103,42 +131,89 @@ export function ScansPage({ scanStatus, refreshKey, onScanStarted }: Props) {
         <div className="flex items-center gap-3 rounded-2xl border border-blue-200 bg-blue-50 px-5 py-4 text-sm text-blue-900">
           <Loader2 className="h-5 w-5 animate-spin text-blue-600 shrink-0" />
           <div>
-            <div className="font-semibold">Scan in progress ({scanStatus.phase})</div>
+            <div className="font-semibold">Scan in progress</div>
             <div className="text-xs text-blue-700">{scanStatus.message}</div>
           </div>
         </div>
       )}
 
       {/* Run Controls + Schedule */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         {/* Manual Trigger */}
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
-          <h2 className="text-sm font-semibold text-slate-900">On-Demand Scan</h2>
-          <button
-            onClick={handleRun}
-            disabled={scanStatus.is_running}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-blue-700 disabled:opacity-50"
-          >
-            {scanStatus.is_running ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Play className="h-3.5 w-3.5 fill-current" />
+          <h2 className="text-sm font-semibold text-slate-900">Scan</h2>
+          <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); void handleRun(); }}>
+            <div className="space-y-1.5">
+              <label htmlFor="scan-roles" className="block text-sm font-medium">Roles</label>
+              <SearchTerms id="scan-roles" roles value={search.roles} onChange={(roles) => onSearchChange({ roles })} />
+            </div>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <label htmlFor="scan-experience" className="block text-sm font-medium">Experience</label>
+                <select id="scan-experience" className={FIELD_CLASS} value={search.experience}
+                  onChange={(event) => onSearchChange({ experience: event.target.value as ScanSearchFields["experience"] })}>
+                  {Object.entries(EXPERIENCE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </select>
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="scan-location" className="block text-sm font-medium">Locations</label>
+                <SearchTerms id="scan-location" value={search.location} onChange={(location) => onSearchChange({ location })} />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="scan-min-pay" className="block text-sm font-medium">Minimum annual pay</label>
+                <input id="scan-min-pay" className={FIELD_CLASS} type="number" min={1} max={100_000_000}
+                  value={search.minPay} onChange={(event) => onSearchChange({ minPay: event.target.value })} />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="scan-currency" className="block text-sm font-medium">Compare pay in</label>
+                <select id="scan-currency" className={FIELD_CLASS} value={search.currency} required={Boolean(search.minPay)}
+                  onChange={(event) => onSearchChange({ currency: event.target.value as ScanSearchFields["currency"] })}>
+                  <option value="">Select currency</option>
+                  {CURRENCIES.map((currency) => <option key={currency}>{currency}</option>)}
+                </select>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={search.relatedTitles}
+                  onChange={(e) => onSearchChange({ relatedTitles: e.target.checked })} />
+                Include related job titles
+              </label>
+              {search.experience !== "any" && (
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" checked={search.unknownExperience}
+                    onChange={(e) => onSearchChange({ unknownExperience: e.target.checked })} />
+                  Include unclear experience requirements
+                </label>
+              )}
+            </div>
+            {search.minPay && (
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={search.includeUnknownPay}
+                  onChange={(event) => onSearchChange({ includeUnknownPay: event.target.checked })} />
+                Include jobs with unlisted or unclear pay
+              </label>
             )}
-            Run Scan
-          </button>
-
-          {/* Seen Keys summary */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
-            <span className="tabular-nums">
-              Seen postings: <strong className="text-slate-700">{seenJobsCount.toLocaleString()}</strong>
-            </span>
-            <button
-              onClick={handleClearSeen}
-              className="inline-flex items-center gap-1 text-rose-600 hover:underline"
-            >
-              <Trash2 className="h-3 w-3" /> Reset cache
-            </button>
-          </div>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button className="primary text-sm disabled:opacity-50" disabled={scanStatus.is_running || starting || savingFilters}>
+                  {scanStatus.is_running || starting ? <Loader2 size={16} className="animate-spin" /> : <Play size={14} />}
+                  Run Scan
+                </button>
+                <button type="button" onClick={handleSaveFilters} disabled={savingFilters || starting}
+                  className="inline-flex items-center gap-2 rounded border border-slate-300 px-3 py-2 text-sm font-medium hover:bg-slate-50 disabled:opacity-50">
+                  <Save size={14} aria-hidden="true" /> Save Filters
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={handleClearSeen}
+                className="inline-flex items-center gap-2 rounded border border-rose-200 px-3 py-2 text-sm font-medium text-rose-700 hover:bg-rose-50"
+              >
+                <Trash2 size={14} aria-hidden="true" /> Reset cache
+              </button>
+            </div>
+          </form>
         </div>
 
         {/* Automatic Schedule */}
@@ -159,6 +234,7 @@ export function ScansPage({ scanStatus, refreshKey, onScanStarted }: Props) {
                 {schedule.enabled ? "Enabled" : "Paused"}
               </label>
             </div>
+            <p className="text-xs text-slate-600">Uses your saved scan filters.</p>
             <div className="flex flex-wrap gap-1.5">
               {WEEKDAYS.map((day, idx) => {
                 const active = schedule.days_of_week.includes(idx);
@@ -228,6 +304,18 @@ export function ScansPage({ scanStatus, refreshKey, onScanStarted }: Props) {
           <div className="divide-y divide-slate-100">
             {runs.map((run) => {
               const isOpen = expandedId === run.id;
+              const filters = run.summary?.filters;
+              const counts = run.summary?.counts;
+              const applied = run.summary?.applied_matches ?? [];
+              const errors = run.summary?.job_errors ?? [];
+              const searchDetails = filters ? [
+                filters.roles.join(" or "),
+                filters.experience !== "default" && filters.experience !== "any" && EXPERIENCE_LABELS[filters.experience],
+                filters.location,
+                filters.include_related_titles && "Related titles",
+                filters.include_unknown_experience && filters.experience !== "any" && "Unclear experience included",
+                filters.min_annual_pay && `${filters.currency} ${filters.min_annual_pay.toLocaleString()} minimum annual pay`,
+              ].filter(Boolean).join(" · ") : "";
               return (
                 <div key={run.id}>
                   <button
@@ -254,10 +342,11 @@ export function ScansPage({ scanStatus, refreshKey, onScanStarted }: Props) {
                         {run.trigger}
                       </span>
                     </div>
-                    <div className="flex items-center gap-4 text-xs text-slate-600 tabular-nums">
-                      <span>Scanned: <strong>{run.total_scanned}</strong></span>
-                      <span>New: <strong>{run.new_seen}</strong></span>
-                      <span className="text-blue-700">Flagged: <strong>{run.flagged_jobs}</strong></span>
+                    <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 tabular-nums">
+                      {counts && <span>Checked <strong>{counts.postings.toLocaleString()}</strong></span>}
+                      <span>Role &amp; location <strong>{run.total_scanned}</strong></span>
+                      {applied.length > 0 && <span>In Applications <strong>{applied.length}</strong></span>}
+                      <span className="text-blue-700">Selected <strong>{run.flagged_jobs}</strong></span>
                       {run.error_count > 0 && (
                         <span className="text-amber-700">Errors: <strong>{run.error_count}</strong></span>
                       )}
@@ -265,28 +354,94 @@ export function ScansPage({ scanStatus, refreshKey, onScanStarted }: Props) {
                   </button>
                   {isOpen && (
                     <div className="border-t border-slate-100 bg-slate-50/60 px-6 py-4 space-y-3 text-xs">
+                      {searchDetails && <p className="text-slate-700">{searchDetails}</p>}
+                      {run.summary?.exchange_rate_date && (
+                        <p>Pay converted using ECB rates from {run.summary.exchange_rate_date}.</p>
+                      )}
+                      {run.summary?.exchange_rate_date === null && (
+                        <p>Exchange rates unavailable. Foreign salaries counted as unclear pay.</p>
+                      )}
+                      {counts && (
+                        <div className="flex flex-wrap gap-x-5 gap-y-2 text-slate-600 tabular-nums">
+                          <span>{run.summary.boards} boards checked</span>
+                          <span>{counts.seen} already seen</span>
+                          {!!counts.duplicates && <span>{counts.duplicates} duplicates</span>}
+                          {!!counts.summary_only && <span>{counts.summary_only} checked using listing summaries</span>}
+                          {!!counts.avoided && <span>{counts.avoided} avoided</span>}
+                          <span>{counts.experience} excluded by experience</span>
+                          <span>{counts.pay} excluded by pay</span>
+                          {counts.closed > 0 && <span>{counts.closed} closed</span>}
+                        </div>
+                      )}
+                      {!!run.summary?.sources?.length && (
+                        <details>
+                          <summary className="cursor-pointer font-semibold text-slate-700">
+                            Additional sources ({run.summary.sources.length})
+                          </summary>
+                          {run.summary.sources.map((source, index) => (
+                            <div key={index} className="flex justify-between border-b border-slate-200 py-2">
+                              <span>{source.name}</span>
+                              <span>{source.count === null ? "Unavailable" : source.count.toLocaleString() + " postings"}</span>
+                            </div>
+                          ))}
+                          {!!run.summary.discovered?.length && <p className="pt-2">New employer boards · {run.summary.discovered.join(", ")}</p>}
+                        </details>
+                      )}
+                      {applied.length > 0 && (
+                        <details>
+                          <summary className="cursor-pointer font-semibold text-slate-700">
+                            Already in Applications ({applied.length})
+                          </summary>
+                          {applied.map((job, index) => (
+                            <div key={index} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                              <span>{job.company} · {job.role} · {job.location}</span>
+                              <span className="inline-flex items-center gap-2 text-slate-600">
+                                {job.basis === "posting" ? "Same posting" : "Same employer, title and city"}
+                                {/^https?:\/\//i.test(job.link) && (
+                                  <a href={job.link} target="_blank" rel="noreferrer" className="text-blue-700">Source</a>
+                                )}
+                              </span>
+                            </div>
+                          ))}
+                        </details>
+                      )}
+                      {errors.length > 0 && (
+                        <details className="text-amber-800">
+                          <summary className="cursor-pointer font-semibold">Source errors ({errors.length})</summary>
+                          {errors.map((e, index) => (
+                            <p key={index} className="mt-2 break-words">{e.company} · {e.error}</p>
+                          ))}
+                        </details>
+                      )}
+                      {!counts && run.status === "completed" && run.total_scanned > 0 && run.new_seen === 0 && run.flagged_jobs === 0 && (
+                        <p className="text-slate-600">Every match was already in the seen postings cache or saved as a job.</p>
+                      )}
                       {run.summary?.flagged_job_items && run.summary.flagged_job_items.length > 0 && (
                         <div>
-                          <div className="font-semibold text-slate-700 mb-1.5">Flagged Roles</div>
+                          <div className="font-semibold text-slate-700 mb-1.5">Selected roles</div>
                           <div className="space-y-1">
-                            {run.summary.flagged_job_items.map((f, idx) => (
+                            {run.summary.flagged_job_items.slice(0, visibleRoles).map((f, idx) => (
                               <div key={idx} className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-1.5 border border-slate-200/70">
                                 <div className="flex items-center gap-2 min-w-0">
                                   <span className="font-semibold text-slate-900">{f.company}:</span>
                                   <span className="truncate text-slate-700">{f.role}</span>
                                   <span className="text-slate-400">({f.location})</span>
                                 </div>
-                                {f.link && (
+                                {f.source === "Adzuna" && <AdzunaLink link={f.link} />}
+                                {/^https?:\/\//i.test(f.link) && (
                                   <a href={f.link} target="_blank" rel="noreferrer" className="text-blue-600 shrink-0">
                                     <ExternalLink className="h-3.5 w-3.5" />
                                   </a>
                                 )}
                               </div>
                             ))}
+                            {run.summary.flagged_job_items.length > visibleRoles && (
+                              <button className="link" onClick={() => setVisibleRoles((n) => n + 20)}>Show more roles</button>
+                            )}
                           </div>
                         </div>
                       )}
-                      {run.log_text && (
+                      {run.log_text && (!counts || run.status === "failed" || run.summary?.dry_run) && (
                         <pre className="max-h-48 overflow-y-auto rounded-xl bg-slate-900 p-3 font-mono text-[11px] leading-relaxed text-slate-200">
                           {run.log_text}
                         </pre>

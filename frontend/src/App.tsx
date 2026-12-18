@@ -14,6 +14,7 @@ import {
   Settings,
 } from "lucide-react";
 import { api } from "./api";
+import { scanSearchFields, type ScanSearchFields } from "./scanSearch";
 import type { AllSettings, DashboardData, Job, ScanStatus } from "./types";
 import { AddJobModal, type AddJobTarget } from "./components/AddJobModal";
 import { ExcelModal } from "./components/ExcelModal";
@@ -39,6 +40,7 @@ export default function App() {
   });
 
   const [refreshKey, setRefreshKey] = useState(0);
+  const [scanSearchDraft, setScanSearchDraft] = useState<ScanSearchFields | null>(null);
   const [selectedJob, setSelectedJob] = useState<Job | null>(null);
   const [addModalTarget, setAddModalTarget] = useState<AddJobTarget | null>(null);
   const [excelOpen, setExcelOpen] = useState(false);
@@ -49,6 +51,7 @@ export default function App() {
   }));
   const jobView = tab === "jobs" ? "applications" : tab === "new-finds" ? "recent" : "available";
   const filterGroup = jobView === "applications" ? "applications" : "openings";
+  const scanSearch = scanSearchDraft ?? scanSearchFields(settings?.scan_filters);
 
   const wasRunningRef = useRef(false);
 
@@ -266,6 +269,8 @@ export default function App() {
           {tab === "scans" && (
             <ScansPage
               scanStatus={scanStatus}
+              search={scanSearch}
+              onSearchChange={(patch) => setScanSearchDraft((current) => ({ ...(current ?? scanSearch), ...patch }))}
               refreshKey={refreshKey}
               onScanStarted={async () => {
                 setScanStatus(await api.getScanStatus());

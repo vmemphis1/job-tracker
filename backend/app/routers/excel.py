@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 
-from app.database import db_session, get_all_settings, save_setting
+from app.database import db_session, load_setting, save_setting
 from app.services.excel_io import export_workbook_bytes, import_workbook_bytes
 from app.services.lifecycle import sync_job_lifecycle
 
@@ -28,8 +28,8 @@ async def import_excel(
         raise HTTPException(status_code=413, detail="Workbooks larger than 20 MB are not accepted.")
     try:
         with db_session() as conn:
-            settings = get_all_settings(conn)
-            known_regions = [r.name for r in settings.search_profile.regions]
+            # Legacy workbook labels can still refer to a former region name.
+            known_regions = [region["name"] for region in load_setting(conn, "search_profile").get("regions", [])]
             stats = import_workbook_bytes(
                 conn,
                 content=content,

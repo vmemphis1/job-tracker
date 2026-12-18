@@ -8,10 +8,11 @@ import type {
   Job,
   LlmConfig,
   Priority,
+  ScanFilters,
   ScanRun,
   ScanStatus,
   ScheduleConfig,
-  SearchRules,
+  SourceSettings,
   WatchlistItem,
 } from "./types";
 
@@ -50,6 +51,11 @@ function qs(params: Record<string, string | number | boolean | undefined | null>
 }
 
 export const api = {
+  occupations: (q: string) => request<string[]>("/api/scans/occupations" + qs({q})),
+  locations: (q: string) => request<string[]>("/api/scans/locations" + qs({q})),
+  getSources: () => request<SourceSettings>("/api/settings/sources"),
+  updateSources: (config: Pick<SourceSettings, "enabled" | "learn_boards"> & {app_id: string; app_key: string; clear_key: boolean}) =>
+    request<SourceSettings>("/api/settings/sources", { method: "PUT", body: JSON.stringify(config) }),
   resetListings: () => request<{ cleared: number }>("/api/settings/listings-and-new-finds", { method: "DELETE" }),
   addToListings: (id: number) => request<Job>(`/api/jobs/${id}/add-to-listings`, { method: "POST" }),
   // Dashboard
@@ -169,6 +175,8 @@ export const api = {
   listScans: (limit = 25) => request<ScanRun[]>(`/api/scans${qs({ limit })}`),
   triggerScan: (data: {
     title_query?: string;
+    filters?: ScanFilters;
+    save_filters?: boolean;
     include_jobs?: boolean;
     include_phd?: boolean;
     dry_run?: boolean;
@@ -178,7 +186,6 @@ export const api = {
     method: "POST",
     body: JSON.stringify(data),
   }),
-  getSeenStats: () => request<{ job: number }>("/api/scans/seen-stats"),
   importSeenFile: (kind: "job", file: File) => {
     const fd = new FormData();
     fd.append("file", file);
@@ -194,9 +201,8 @@ export const api = {
   getSettings: () => request<AllSettings>("/api/settings"),
   saveCandidateProfile: (profile: CandidateProfile) =>
     request<CandidateProfile>("/api/settings/candidate-profile", { method: "PUT", body: JSON.stringify(profile) }),
-  updateSearchRules: (rules: SearchRules) =>
-    request<SearchRules>("/api/settings/search-rules", { method: "PUT", body: JSON.stringify(rules) }),
-  resetSearchRules: () => request<SearchRules>("/api/settings/search-rules/reset", { method: "POST" }),
+  updateScanFilters: (filters: ScanFilters) =>
+    request<ScanFilters>("/api/settings/scan-filters", { method: "PUT", body: JSON.stringify(filters) }),
   updateLlm: (config: LlmConfig) =>
     request<LlmConfig>("/api/settings/llm", { method: "PUT", body: JSON.stringify(config) }),
   testLlm: (config: LlmConfig) =>

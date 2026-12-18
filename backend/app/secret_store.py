@@ -1,4 +1,4 @@
-"""Keeps the AI provider key in the operating system's keychain instead of the SQLite file.
+"""Keeps provider credentials in the operating system's keychain instead of the SQLite file.
 
 macOS Keychain, Windows Credential Locker and the Secret Service on Linux are used through the
 ``keyring`` package. When no keychain is available (for example a headless Linux box), callers fall
@@ -35,29 +35,29 @@ def keychain_available() -> bool:
     return _backend() is not None
 
 
-def get_key() -> str | None:
+def get_key(account: str = ACCOUNT) -> str | None:
     """The stored key, "" when none is stored, or None when no keychain is available."""
     backend = _backend()
     if backend is None:
         return None
     try:
-        return backend.get_password(SERVICE, ACCOUNT) or ""
+        return backend.get_password(SERVICE, account) or ""
     except Exception as exc:  # noqa: BLE001
         log.warning("Could not read the API key from the keychain: %s", type(exc).__name__)
         return None
 
 
-def set_key(value: str) -> bool:
+def set_key(value: str, account: str = ACCOUNT) -> bool:
     """Stores (or, for an empty value, removes) the key. Returns False when no keychain is available."""
     backend = _backend()
     if backend is None:
         return False
     try:
         if value:
-            backend.set_password(SERVICE, ACCOUNT, value)
+            backend.set_password(SERVICE, account, value)
         else:
             try:
-                backend.delete_password(SERVICE, ACCOUNT)
+                backend.delete_password(SERVICE, account)
             except Exception:  # noqa: BLE001 - nothing stored
                 pass
         return True

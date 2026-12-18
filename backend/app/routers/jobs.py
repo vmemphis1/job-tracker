@@ -17,7 +17,7 @@ from app.schemas import (
 )
 from app.services.lifecycle import AVAILABLE, VISIBLE_NEW_FINDS, LISTING_STATUSES, sync_job_lifecycle
 from app.services.llm_service import assess_job_with_llm
-from app.services.scanner import fetch_description, infer_track, key_for_link
+from app.services.scanner import fetch_saved_description, infer_track, key_for_link
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
@@ -256,6 +256,8 @@ def update_job(job_id: int, payload: JobUpdate) -> JobOut:
         if not existing:
             raise HTTPException(status_code=404, detail="Job not found")
 
+        if "description" in data and data["description"] != existing["description"]:
+            data["detail_loaded"] = bool(data["description"])
         if "status" in data:
             if data["status"] in APPLIED_STATUSES and not existing["applied_at"]:
                 data["applied_at"] = now
@@ -329,16 +331,11 @@ def ai_assess_job(job_id: int) -> JobOut:
             )
         job_dict = dict(row)
 
-    # Fetch ATS job description on demand if missing and dedupe_key encodes an ATS posting
-    desc = job_dict.get("description") or ""
-    dk = job_dict.get("dedupe_key") or ""
-    if not desc and ":" in dk:
-        parts = dk.split(":", 2)
-        if len(parts) == 3 and parts[0] in ("greenhouse", "lever", "ashby", "smartrecruiters"):
-            fetched = fetch_description({"ats": parts[0], "token": parts[1]}, parts[2])
-            if fetched:
-                desc = fetched[:6000]
-                job_dict["description"] = desc
+    fetched = ""
+    if not job_dict["detail_loaded"]:
+        fetched = fetch_saved_description(job_dict.get("dedupe_key") or "", job_dict.get("link") or "")
+        if fetched:
+            job_dict["description"] = fetched
 
     try:
         result = assess_job_with_llm(job_dict, settings.search_profile, settings.llm_config)
@@ -350,7 +347,9 @@ def ai_assess_job(job_id: int) -> JobOut:
         conn.execute(
             """
             UPDATE jobs
-            SET priority=?, fit=?, why_fits=?, watch_outs=?, track=?, description=?, updated_at=?
+            SET priority=?, fit=?, why_fits=?, watch_outs=?, track=?,
+                description=CASE WHEN detail_loaded=0 THEN coalesce(nullif(?, ''), description) ELSE description END,
+                updated_at=?
             WHERE id=?
             """,
             (
@@ -359,7 +358,7 @@ def ai_assess_job(job_id: int) -> JobOut:
                 result.why_fits or job_dict["why_fits"],
                 result.watch_outs or job_dict["watch_outs"],
                 result.track_or_theme or job_dict["track"],
-                desc,
+                fetched,
                 now,
                 job_id,
             ),

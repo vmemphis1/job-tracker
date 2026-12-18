@@ -1,97 +1,10 @@
 from __future__ import annotations
 
-from app.schemas import LlmConfig, RegionRule, ScheduleConfig, SearchProfile
+from app.schemas import LlmConfig, ScheduleConfig, SearchProfile
 
 
 def default_search_profile() -> SearchProfile:
-    return SearchProfile(
-        candidate_name="",
-        regions=[
-            RegionRule(
-                id="us",
-                name="United States",
-                short_label="US",
-                patterns=[
-                    "united states", r"\bUSA?\b", "new york", r"\bnyc\b", "san francisco",
-                    "bay area", "chicago", "seattle", "boston", "austin", "washington",
-                    r"\bD\.?C\.?\b", "palo alto", "mountain view", "menlo park", "los angeles",
-                    "denver", "miami", "atlanta", "philadelphia", "bala cynwyd", "stamford",
-                    "greenwich", "jersey city", "princeton", "costa mesa", "irvine", "san diego",
-                    "san jose", "sunnyvale", "redmond", "bellevue", "pittsburgh", "houston",
-                    "dallas", "arlington", "reston", "herndon", "mclean", "el segundo",
-                    "hawthorne", "san mateo", "oakland", "berkeley", "cambridge, ma",
-                    r",\s*(CA|NY|IL|WA|TX|MA|CO|VA|GA|FL|CT|NJ|PA|DC|MD|NC|OR|UT|AZ|OH|MI|MN)\b",
-                ],
-                max_years_early=2,
-                max_years_open=1,
-                priority_boost=0,
-                watch_note="",
-                remote_global=False,
-            ),
-            RegionRule(
-                id="uk",
-                name="United Kingdom",
-                short_label="UK",
-                patterns=["london", "united kingdom", r"\bUK\b", r"\bGB\b", "england"],
-                max_years_early=2,
-                max_years_open=1,
-                priority_boost=0,
-                watch_note="",
-                remote_global=False,
-            ),
-            RegionRule(
-                id="australia",
-                name="Australia",
-                short_label="Australia",
-                patterns=[
-                    "australia", "sydney", "melbourne", "brisbane", "queensland", r"\bqld\b",
-                    "gold coast", "sunshine coast", "toowoomba", "ipswich", "canberra",
-                    "adelaide", "perth", "hobart", "darwin", r"\bnsw\b", r"\bvic\b", r"\bact\b",
-                    "wollongong", "geelong", r"\bAU\b", r"\bAUS\b",
-                ],
-                max_years_early=2,
-                max_years_open=2,
-                priority_boost=0,
-                watch_note="",
-                remote_global=False,
-            ),
-            RegionRule(
-                id="remote",
-                name="Remote",
-                short_label="Remote",
-                patterns=[],
-                max_years_early=2,
-                max_years_open=1,
-                priority_boost=0,
-                watch_note="Remote: verify time-zone and country eligibility.",
-                remote_global=True,
-            ),
-        ],
-        role_include_keywords=[
-            "graduate", "new grad", "junior", "entry level", "entry-level", "early career",
-            "trainee", "analyst", "associate", "apprentice", "internship program",
-        ],
-        role_exclude_keywords=[],
-        exclude_senior_titles=True,
-        senior_keywords=[
-            "senior", r"\bsr\.?\b", r"(?<!technical )\bstaff\b", "principal", r"\blead\b",
-            "manager", "director", "head of", r"\bvp\b", "vice president", "chief",
-            r"\bII\b", r"\bIII\b", r"\bIV\b", r"\b[2-9]\b(?!\d)", r"level [2-9]",
-            "expert", "distinguished",
-        ],
-        early_strong_keywords=[
-            r"(?<!under)graduate", r"\bgrad\b", "new grad", "new college", "university",
-            "campus", r"entry[- ]level", r"\bentry\b", "junior", r"early[- ]career",
-            "apprentice", "resident", "residency", "fellow", "rotational", "2026", "2027",
-            r"\b(I|1)\b$", r"engineer i\b", "level 1", "associate product manager", r"\bAPM\b",
-        ],
-        early_weak_keywords=[r"\bassociate\b", "analyst"],
-        exclude_internships=True,
-        exclude_phd_required=True,
-        exclude_later_grad_programs=False,
-        top_sectors=["AI lab", "AI evaluation", "Trading / quant", "Defence tech", "Defence tech / data"],
-        excluded_employers=[],
-    )
+    return SearchProfile()
 
 
 def default_llm_config() -> LlmConfig:

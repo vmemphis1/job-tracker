@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import time
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -17,6 +18,8 @@ def _make_client(tmp_path: Path, monkeypatch) -> TestClient:
     monkeypatch.setattr(cfg, "DB_PATH", db_file)
     monkeypatch.setattr(db, "DB_PATH", db_file)
     db.init_db(db_file, seed_companies=True)
+    # Network sources are exercised separately using fixture responses.
+    monkeypatch.setattr("app.services.scheduler.sources", lambda filters, credentials: [])
     from app.main import app
 
     # Requests must be addressed to this machine, so use a local base URL rather than "testserver".
@@ -32,7 +35,7 @@ def test_jobs_watchlist_and_settings_crud(tmp_path: Path, monkeypatch) -> None:
     # Starter companies were seeded
     r_cos = client.get("/api/companies")
     assert r_cos.status_code == 200
-    assert len(r_cos.json()) == 134
+    assert len(r_cos.json()) == len(json.loads(cfg.STARTER_COMPANIES_PATH.read_text()))
 
     # Create a new find and promote it to tracked Applications
     r_create = client.post(
@@ -388,7 +391,7 @@ def test_program_dates_and_application(tmp_path: Path, monkeypatch) -> None:
 def test_board_search_and_withdrawals(tmp_path: Path, monkeypatch) -> None:
     from app.services.scanner import FETCHERS
     from app.services.scheduler import ScanManager
-    from app.schemas import ScanTriggerRequest
+    from app.schemas import ScanFilters, ScanTriggerRequest
 
     client = _make_client(tmp_path, monkeypatch)
     boards = client.get("/api/companies").json()
@@ -419,7 +422,7 @@ def test_board_search_and_withdrawals(tmp_path: Path, monkeypatch) -> None:
 
     monkeypatch.setitem(FETCHERS, target["ats"], fetch)
     manager = ScanManager()
-    request = ScanTriggerRequest(title_query="graduate accountant")
+    request = ScanTriggerRequest(title_query="graduate accountant", filters=ScanFilters(experience="graduate"))
     manager._run_scan_worker(1, request)
     listing = client.get("/api/jobs?view=available").json()
     recent = client.get("/api/jobs?view=recent").json()
@@ -456,9 +459,7 @@ def test_board_search_and_withdrawals(tmp_path: Path, monkeypatch) -> None:
     assert client.delete("/api/settings/listings-and-new-finds").json() == {"cleared": 2}
     assert client.get("/api/scans/seen-stats").json() == {"job": 0}
     assert client.put("/api/companies/preferences", json={"name": other["name"], "preference": None}).status_code == 204
-    profile = client.get("/api/settings").json()["search_profile"]
-    profile["role_include_keywords"] = ["graduate accountant"]
-    assert client.put("/api/settings/search-rules", json=profile).status_code == 200
+    assert client.put("/api/settings/scan-filters", json={"roles": ["graduate accountant"]}).status_code == 200
     manager._run_scan_worker(7, ScanTriggerRequest())
     assert {(job["company"], job["link"]) for job in client.get("/api/jobs?view=available").json()} == {
         (target["name"], remaining["url"]), (target["name"], cached_match["url"]),
@@ -467,6 +468,83 @@ def test_board_search_and_withdrawals(tmp_path: Path, monkeypatch) -> None:
         (other["name"], remaining["url"]), (other["name"], cached_match["url"]),
     }
     assert len(client.get("/api/jobs?view=applications").json()) == 1
+
+
+def test_structured_scan_combines_experience_roles_location_and_pay(tmp_path: Path, monkeypatch) -> None:
+    from app.schemas import ScanTriggerRequest
+    from app.services.scanner import FETCHERS
+    from app.services.scheduler import scan_manager
+
+    client = _make_client(tmp_path, monkeypatch)
+    monkeypatch.setattr("app.services.exchange_rates.fetch_rates", lambda: {
+        "date": "2026-12-17", "rates": {"USD": 1.0, "AUD": 1.5},
+    })
+    board = client.get("/api/companies").json()[0]
+    with db.db_session() as conn:
+        conn.execute("UPDATE companies SET enabled = id=?", (board["id"],))
+
+    fixtures = [
+        ("Graduate Software Engineer", "Sydney, NSW", "Training provided.", "A$85k–A$110k"),
+        ("AI Engineer", "Melbourne; AU - Sydney", "Our graduate program offers annual salary of AUD $105,000.", ""),
+        ("Graduate Accountant", "Sydney, Australia", "Training provided.", "AUD 105k"),
+        ("Software Engineer", "Sydney, Australia", "Experienced hire.", "AUD 105k"),
+        ("Graduate AI Engineer", "Sydney, Australia", "Requires five years of experience.", "AUD 105k"),
+        ("Graduate AI Engineer", "Melbourne, Australia", "Training provided.", "AUD 105k"),
+        ("Graduate AI Engineer", "Sydney, Australia", "Training provided.", "A$70k–A$80k"),
+        ("Graduate AI Engineer", "Sydney, Australia", "Base salary: USD $120K–$155K.", ""),
+        ("Graduate AI Engineer", "Sydney, Australia", "Pay: AUD $70 per hour.", ""),
+        ("Graduate AI Engineer", "Sydney, Australia", "Training provided.", ""),
+    ]
+    postings = [
+        {"id": str(i), "title": title, "location": location, "desc": desc,
+         "comp": comp, "url": f"https://example.org/search/{i}", "posted": None}
+        for i, (title, location, desc, comp) in enumerate(fixtures)
+    ]
+    monkeypatch.setitem(FETCHERS, board["ats"], lambda _board: postings)
+    with db.db_session() as conn:
+        db.save_setting(conn, "search_profile", {
+            "candidate_summary": "Example candidate",
+            "restrict_locations": True,
+            "regions": [{"name": "United States", "patterns": ["United States"]}],
+            "role_include_keywords": ["accountant"],
+            "role_exclude_keywords": ["engineer"],
+            "excluded_employers": [board["name"]],
+        })
+    assert "role_exclude_keywords" not in client.get("/api/settings").json()["search_profile"]
+
+    filters = {"roles": ["Software engineer", "AI engineer"], "experience": "graduate",
+               "location": "Sydney, Australia", "min_annual_pay": 100_000, "currency": "AUD",
+               "include_unknown_pay": False, "include_unknown_experience": False, "include_related_titles": False}
+    assert client.post("/api/scans/trigger", json={"filters": {**filters, "currency": None}}).status_code == 422
+    response = client.post("/api/scans/trigger", json={"filters": filters, "save_filters": True})
+    assert response.status_code == 200
+    deadline = time.monotonic() + 5
+    while client.get("/api/scans/status").json()["is_running"]:
+        assert time.monotonic() < deadline, "Test scan did not finish"
+        time.sleep(0.01)
+
+    run = client.get("/api/scans?limit=1").json()[0]
+    assert run["status"] == "completed"
+    assert run["summary"]["filters"] == filters
+    assert client.get("/api/settings").json()["scan_filters"] == filters
+    results = client.get("/api/jobs?view=recent").json()
+    assert run["summary"]["exchange_rate_date"] == "2026-12-17"
+    assert {job["link"] for job in results} == {postings[0]["url"], postings[1]["url"], postings[7]["url"]}
+    assert {job["pay"] for job in results} == {"A$85k–A$110k", "AUD $105,000", "USD $120K–$155K"}
+
+    scheduled_posting = {**postings[0], "id": "scheduled", "url": "https://example.org/search/scheduled"}
+    postings.append(scheduled_posting)
+    scan_manager.start_scan(ScanTriggerRequest(), trigger="scheduled")
+    deadline = time.monotonic() + 5
+    while client.get("/api/scans/status").json()["is_running"]:
+        assert time.monotonic() < deadline, "Scheduled test scan did not finish"
+        time.sleep(0.01)
+    scheduled_run = client.get("/api/scans?limit=1").json()[0]
+    assert scheduled_run["trigger"] == "scheduled"
+    assert scheduled_run["summary"]["filters"] == filters
+    assert {job["link"] for job in client.get("/api/jobs?view=recent").json()} == {
+        postings[0]["url"], postings[1]["url"], postings[7]["url"], scheduled_posting["url"],
+    }
 
 
 def test_resume_check(tmp_path: Path, monkeypatch) -> None:
@@ -547,7 +625,7 @@ def test_pdf_agreement_requires_three_readable_extracts(tmp_path: Path, monkeypa
         assert result["text"] == "Skills SQL Python"
 
 
-def test_resume_draft_and_candidate_settings_are_independent_of_search_rules(tmp_path: Path, monkeypatch) -> None:
+def test_resume_draft_and_candidate_settings_are_independent_of_scan_filters(tmp_path: Path, monkeypatch) -> None:
     client = _make_client(tmp_path, monkeypatch)
     initial = client.get("/api/settings").json()["search_profile"]
     resume = (
@@ -576,16 +654,14 @@ def test_resume_draft_and_candidate_settings_are_independent_of_search_rules(tmp
     assert client.get("/api/settings").json()["search_profile"] == initial
 
     draft_fields = draft.json()["profile"]
-    rules = {key: value for key, value in initial.items() if key not in draft_fields and key != "candidate_name"}
-    rules["role_include_keywords"] = ["analytics"]
-    assert client.put("/api/settings/search-rules", json={**rules, **draft_fields}).json() == rules
+    filters = client.put("/api/settings/scan-filters", json={"roles": ["analytics"], **draft_fields}).json()
     assert client.get("/api/settings").json()["search_profile"]["candidate_skills"] == initial["candidate_skills"]
 
     edited = {**draft_fields, "target_roles": ["Business Analyst"]}
     assert client.put("/api/settings/candidate-profile", json=edited).json() == edited
-    assert client.get("/api/settings").json()["search_profile"]["role_include_keywords"] == ["analytics"]
-    assert client.post("/api/settings/search-rules/reset").status_code == 200
-    assert client.get("/api/settings").json()["search_profile"] == {**initial, **edited}
+    settings = client.get("/api/settings").json()
+    assert settings["scan_filters"] == filters
+    assert settings["search_profile"] == {**initial, **edited}
 
 
 def test_job_countries_and_cities_come_from_posting_locations(tmp_path: Path, monkeypatch) -> None:
@@ -684,7 +760,7 @@ def test_employer_preferences_hide_existing_finds_without_losing_them(tmp_path: 
     prefs = "/api/companies/preferences"
     catalog = client.get("/api/companies").json()
     assert client.get(prefs).json() == []
-    assert len(catalog) == 134
+    assert len(catalog) == len(json.loads(cfg.STARTER_COMPANIES_PATH.read_text()))
     assert client.put(prefs, json={"name": "  Example   Labs ", "preference": "avoid"}).status_code == 204
     found = client.post("/api/jobs", json={"company": "EXAMPLE LABS", "role": "Graduate Engineer"}).json()
     applied = client.post("/api/jobs", json={
@@ -709,3 +785,64 @@ def test_employer_preferences_hide_existing_finds_without_losing_them(tmp_path: 
     assert client.put(prefs, json={"name": "Example Labs", "preference": None}).status_code == 204
     restored = next(c for c in client.get("/api/companies").json() if c["id"] == board["id"])
     assert restored["enabled"] and not restored["targeted"]
+
+
+def test_source_upgrade_respects_previous_choices(tmp_path: Path, monkeypatch) -> None:
+    client = _make_client(tmp_path, monkeypatch)
+    with db.db_session() as conn:
+        conn.execute("DELETE FROM companies WHERE name IN ('Amazon', 'Maincode', 'Optiver')")
+        conn.execute("DELETE FROM settings WHERE key='_board_catalog'")
+    client.put("/api/companies/preferences", json={"name": "Amazon", "preference": "avoid"})
+    client.put("/api/companies/preferences", json={"name": "Maincode", "preference": "favourite"})
+    for _ in range(2):
+        db.init_db(tmp_path / "api_test.db")
+    with db.db_session() as conn:
+        enabled = {row["name"]: row["targeted"] for row in db.scan_companies(conn)}
+    assert "Amazon" not in enabled and "Optiver" not in enabled
+    assert enabled["Maincode"] is True
+    assert len(client.get("/api/companies/preferences").json()) == 2
+
+
+def test_scan_reports_applications_without_duplicating_or_hiding_new_rounds(tmp_path: Path, monkeypatch) -> None:
+    from app.schemas import ScanFilters, ScanTriggerRequest
+    from app.services.scanner import FETCHERS
+    from app.services.scheduler import ScanManager
+
+    client = _make_client(tmp_path, monkeypatch)
+    with db.db_session() as conn:
+        conn.execute("UPDATE companies SET enabled = (ats='virgin')")
+        conn.execute("INSERT INTO scan_runs (started_at, status, trigger) VALUES ('2027-01-01','running','manual')")
+    title = "Graduate Integration Engineer"
+    for link, role in [("https://www.seek.com.au/job/123", title),
+                       ("https://example.org/jobs/1?ref=email", "Graduate Software Engineer")]:
+        response = client.post("/api/jobs", json={
+            "company": "Virgin Australia", "role": role, "link": link,
+            "status": "Applied", "location": "Brisbane (hybrid)",
+        })
+        assert response.status_code == 201
+
+    def postings(_):
+        return [
+            {"id": str(i), "title": role, "location": city, "posted": posted, "desc": "",
+             "url": f"https://example.org/jobs/{i}"}
+            for i, (role, city, posted) in enumerate([
+                (title, "Brisbane, QLD", None),
+                ("Graduate Software Engineer", "Brisbane", None),
+                (title, "Brisbane, QLD", "2099-01-01"),
+                (title, "Sydney", None),
+                ("Integration Engineer", "Sydney", None),
+            ])
+        ]
+
+    monkeypatch.setitem(FETCHERS, "virgin", postings)
+    request = ScanTriggerRequest(filters=ScanFilters(experience="graduate", location="Australia"))
+    ScanManager()._run_scan_worker(1, request)
+    run = client.get("/api/scans?limit=1").json()[0]
+    assert run["status"] == "completed"
+    assert run["summary"]["counts"]["postings"] == 5
+    assert run["summary"]["counts"]["experience"] == 1
+    assert [m["basis"] for m in run["summary"]["applied_matches"]] == ["employer_title_city", "posting"]
+    assert {job["link"] for job in client.get("/api/jobs?view=recent").json()} == {
+        "https://example.org/jobs/2", "https://example.org/jobs/3",
+    }
+    assert len(client.get("/api/jobs?view=applications").json()) == 2
