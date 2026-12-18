@@ -118,6 +118,12 @@ def get_dashboard(deadline_days: int = Query(default=21, ge=1, le=90)) -> dict[s
             ).fetchall()
         ]
 
+        watchlist_updated = conn.execute(
+            """SELECT max(updated_at) FROM (
+                SELECT updated_at FROM watchlist_items
+                UNION ALL SELECT updated_at FROM settings WHERE key='program_scan'
+            )"""
+        ).fetchone()[0]
         watchlist_items = [
             WatchlistOut(**dict(r))
             for r in conn.execute(
@@ -132,6 +138,7 @@ def get_dashboard(deadline_days: int = Query(default=21, ge=1, le=90)) -> dict[s
             {
                 "id": item.id, "company": item.company, "program": item.program,
                 "priority": item.priority, "status": item.status, "closes_date": item.closes_date,
+                "checked_at": item.checked_at,
                 "opening": item.opening,
             }
             for item in sorted(watchlist_items, key=opening_sort_key)[:6]
@@ -174,6 +181,7 @@ def get_dashboard(deadline_days: int = Query(default=21, ge=1, le=90)) -> dict[s
         "upcoming_deadlines": deadlines,
         "recent_new_finds": recent_finds,
         "watchlist_highlights": watchlist_highlights,
+        "watchlist_updated": watchlist_updated,
         "has_imported": has_imported,
         "last_scan": last_scan,
         "scan_status": scan_manager.get_status(),

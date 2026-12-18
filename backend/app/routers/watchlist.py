@@ -6,8 +6,9 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
-from app.database import db_session, local_today_iso, utc_now_iso
-from app.schemas import JobOut, WatchlistCreate, WatchlistOut, WatchlistPromoteRequest, WatchlistUpdate
+from app.database import db_session, local_today_iso, save_setting, utc_now_iso
+from app.schemas import JobOut, ProgramFilters, WatchlistCreate, WatchlistOut, WatchlistPromoteRequest, WatchlistUpdate
+from app.services import program_scan
 
 router = APIRouter(prefix="/api/watchlist", tags=["watchlist"])
 
@@ -40,15 +41,48 @@ def list_watchlist(status: str | None = None, priority: str | None = None, q: st
     return sorted(items, key=opening_sort_key)
 
 
-def opening_sort_key(item: WatchlistOut) -> tuple[date, str]:
+def opening_sort_key(item: WatchlistOut) -> tuple[bool, date, str]:
     opening = item.opening
-    return (opening.date if opening else date.max, item.company.casefold())
+    today = local_today_iso()
+    live = (item.status in ("Watching", "Opened") and
+            (not item.closes_date or item.closes_date >= today) and
+            (not item.confirmed_open_date or item.confirmed_open_date <= date.today()) and
+            (item.status == "Opened" or bool(item.confirmed_open_date and item.closes_date)))
+    return (not live, opening.date if opening else date.max, item.company.casefold())
+
+
+@router.get("/scan")
+def last_program_scan():
+    with db_session() as conn:
+        return program_scan.latest(conn)
+
+
+@router.put("/scan/filters")
+def update_program_filters(filters: ProgramFilters):
+    with db_session() as conn:
+        save_setting(conn, "program_filters", filters.model_dump())
+        return program_scan.latest(conn)
+
+
+@router.post("/scan")
+def scan_programs():
+    result = program_scan.scan()
+    if result is None:
+        raise HTTPException(status_code=409, detail="A Watchlist check is already running.")
+    return result
 
 
 @router.post("", response_model=WatchlistOut, status_code=201)
 def create_watchlist_item(payload: WatchlistCreate) -> WatchlistOut:
     now = utc_now_iso()
     with db_session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        saved = conn.execute(
+            "SELECT * FROM watchlist_items WHERE employer_key(company)=employer_key(?) AND employer_key(program)=employer_key(?) AND link=?",
+            (payload.company, payload.program, payload.link.strip()),
+        ).fetchone()
+        if saved:
+            return _row_to_item(saved)
         cur = conn.execute(
             """
             INSERT INTO watchlist_items (
@@ -87,9 +121,11 @@ def update_watchlist_item(item_id: int, payload: WatchlistUpdate) -> WatchlistOu
 
     data["updated_at"] = utc_now_iso()
     with db_session() as conn:
-        existing = conn.execute("SELECT id FROM watchlist_items WHERE id = ?", (item_id,)).fetchone()
+        existing = conn.execute("SELECT * FROM watchlist_items WHERE id = ?", (item_id,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Watchlist item not found")
+        if any(data[k] != existing[k] for k in ("link", "company", "program", "status") if k in data):
+            data.update(checked_at=None, posting_link=None)
         sets = ", ".join(f"{k} = ?" for k in data.keys())
         conn.execute(f"UPDATE watchlist_items SET {sets} WHERE id = ?", (*data.values(), item_id))
         row = conn.execute("SELECT * FROM watchlist_items WHERE id = ?", (item_id,)).fetchone()

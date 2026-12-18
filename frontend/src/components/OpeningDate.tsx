@@ -34,14 +34,14 @@ export function OpeningDate({ opening }: { opening?: WatchlistOpening | null }) 
   );
 }
 
-type OpeningDetails = Pick<WatchlistItem, "opening" | "closes_date" | "status">;
+type OpeningDetails = Pick<WatchlistItem, "opening" | "closes_date" | "status" | "checked_at">;
 
 function isConfirmedOpen(program: Partial<OpeningDetails>) {
   const today = new Date().setHours(0, 0, 0, 0);
   const opening = program.opening?.kind === "confirmed" ? program.opening.date : null;
   const opens = opening ? Date.parse(`${opening}T00:00:00`) : NaN;
   const closes = program.closes_date ? Date.parse(`${program.closes_date}T00:00:00`) : NaN;
-  if (program.status === "Closed" || opens > today || closes < today) return false;
+  if (!["Watching", "Opened"].includes(program.status ?? "") || opens > today || closes < today) return false;
   return program.status === "Opened" || (opens <= today && closes >= today);
 }
 
@@ -50,7 +50,8 @@ export function OpeningStatus({ program }: { program: Partial<OpeningDetails> })
   const Icon = open ? Check : X;
   const label = open ? "Confirmed open" : "Not confirmed open";
   return (
-    <span className={`inline-flex align-middle ${open ? "text-emerald-800" : "text-slate-500"}`} title={label}>
+    <span className={`inline-flex align-middle ${open ? "text-emerald-800" : "text-slate-500"}`}
+      title={program.checked_at ? label + " · Checked " + new Date(program.checked_at).toLocaleString() : label}>
       <Icon size={16} aria-hidden="true" />
       <span className="sr-only">{label}</span>
     </span>

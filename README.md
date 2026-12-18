@@ -17,7 +17,7 @@ Most job trackers are passive CRUD tables—you still have to find roles manuall
 1. **Automated discovery** checks public career sites and job boards on demand or on a local schedule. Scans use the filters you set on the Scans page.
 2. Scans skip employers marked **Avoid**. Matches from favourites go straight to **Job Listings**. Other finds stay in **New Finds** until you select **Add**. Resetting Job Listings clears both lists and the seen cache while preserving applications.
 3. Marking a listing as **Applied** or setting an active status such as **Shortlisted** moves it into **Applications**, where you can update stages and apply bulk actions. Rejected applications are hidden by default.
-4. **Future Intakes (`Watchlist`)**: Track upcoming graduate cohorts, internships, or EOI portals before they open, then promote them into **Job Listings** in one click when applications go live.
+4. **Watchlist** tracks graduate programs between application rounds. Use **Scan programs** to discover upcoming or closed programs, then select **Watch** to follow one.
 
 ---
 
@@ -40,6 +40,23 @@ Click a role to open the **Job Inspector**, edit details such as its closing dat
 **New Finds** holds discoveries until you add them to Job Listings, skip them or the posting closes.
 
 ![New Finds Daily Triage View](docs/screenshots/new-finds.png)
+
+### Watchlist scans
+
+**Watchlist → Scan programs** searches [APSJobs](https://content.apsjobs.gov.au/career-pathways/graduate-programs), the [Queensland Government directory](https://www.qld.gov.au/jobs/graduates/graduate-programs) and selected Australian and UK employer pages, including those in [program_sources.json](backend/app/program_sources.json). Coverage is strongest in Australia and varies by profession and location.
+
+**Edit filters** starts with the roles, locations and related fields saved in Scans. Changing any of those here creates a Watchlist-only search. Select **Follow job scan roles, locations and related fields** to link them again. **Save and scan** runs the new search immediately. Changing filters leaves existing watched programs in place and their automatic checks continue. Avoided employers are excluded.
+
+Enter one or more occupations or fields and one or more locations. A program needs to match any requested role and any requested location. Leave either field empty to search all of that category. A match can be a qualification an employer accepts for a broader intake. It does not guarantee a dedicated role or placement.
+
+- **Related fields** includes broader disciplines and related occupations. Equivalent terms such as lawyer, solicitor and law work even when this is off.
+- **Statewide and national programs** includes intakes that cover a searched city without confirming a specific office.
+- **Training and scholarship pathways** includes separately labelled opportunities such as teacher fellowships. Check eligibility on the employer page.
+- **Directory forecasts** includes predicted future rounds alongside employer notices.
+
+**Directory forecast** identifies a possible future intake from [Commerce Tracker](https://commercetracker.com.au/programs/type/graduate). The scanner prioritises employer notices and checks [SearchTern](https://github.com/KSaifStack/SearchTern-Listings) for advertised openings. Forecast dates stay unlisted. Once you watch one of these programs, the app checks for matching graduate ads on supported employer boards and through the directory feed. Experience and salary filters apply to job ads. Watchlist scans leave job lists, applications and seen postings alone.
+
+After the first Watchlist scan, the app checks supported watched programs about every six hours while running, even if the job scan schedule is off. **Scan programs** also checks them immediately. A tick on Watchlist and Overview means an explicit opening notice, a current confirmed application window, a matching live graduate posting on a connected employer board or a manually confirmed opening. Estimates and interest registrations alone never trigger a tick. **Manual** means the app has no supported source for that entry. Failed checks preserve the last known status.
 
 ### Automated Scans, Scheduling & Configurable Matching Rules
 

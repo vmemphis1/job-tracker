@@ -1,30 +1,51 @@
 import React, { useEffect, useState } from "react";
 import {
+  BookmarkPlus,
   ExternalLink,
   Loader2,
   Plus,
+  Search,
   Trash2,
   X,
 } from "lucide-react";
 import { api } from "../api";
 import { OpeningDate, OpeningStatus } from "../components/OpeningDate";
-import { WATCHLIST_STATUSES, type Priority, type WatchlistItem } from "../types";
+import { ProgramSearch } from "../components/ProgramSearch";
+import { WATCHLIST_STATUSES, type ProgramFilters, type ProgramScan, type WatchlistItem } from "../types";
 
 interface Props {
   refreshKey: number;
   onMutated: () => void;
 }
 
+const PAGE_SIZE = 8;
+
 export function WatchlistPage({ refreshKey, onMutated }: Props) {
   const [items, setItems] = useState<WatchlistItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState<Partial<WatchlistItem> | null>(null);
   const [saving, setSaving] = useState(false);
+  const [scan, setScan] = useState<ProgramScan>({ suggestions: [] });
+  const [scanning, setScanning] = useState(false);
+  const [editingFilters, setEditingFilters] = useState(false);
+  const [savingFilters, setSavingFilters] = useState(false);
+  const [adding, setAdding] = useState("");
+  const [error, setError] = useState("");
+  const [expanded, setExpanded] = useState(false);
+  const [page, setPage] = useState(0);
+  const [query, setQuery] = useState("");
+  const matches = scan.suggestions.filter(p =>
+    [p.company, p.program, p.location].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+  const current = Math.min(page, Math.max(0, Math.ceil(matches.length / PAGE_SIZE) - 1));
+  const start = current * PAGE_SIZE;
 
   const load = async () => {
-    setLoading(true);
     try {
-      setItems(await api.listWatchlist());
+      const [saved, latest] = await Promise.all([api.listWatchlist(), api.programScan()]);
+      setItems(saved);
+      setScan(latest);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load Watchlist.");
     } finally {
       setLoading(false);
     }
@@ -33,6 +54,53 @@ export function WatchlistPage({ refreshKey, onMutated }: Props) {
   useEffect(() => {
     load();
   }, [refreshKey]);
+
+  const scanPrograms = async () => {
+    setScanning(true);
+    setError("");
+    try {
+      setScan(await api.scanPrograms());
+      setQuery("");
+      setPage(0);
+      setExpanded(true);
+      await onMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not scan programs.");
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const watch = async (program: ProgramScan["suggestions"][number]) => {
+    setAdding(program.link);
+    setError("");
+    try {
+      await api.createWatchlist(program);
+      await load();
+      onMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not watch program.");
+    } finally {
+      setAdding("");
+    }
+  };
+
+  const saveFilters = async (filters: ProgramFilters, run: boolean) => {
+    setError("");
+    setSavingFilters(true);
+    try {
+      setScan(await api.saveProgramFilters(filters));
+      setPage(0);
+      setQuery("");
+      if (run) await scanPrograms();
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save filters.");
+      return false;
+    } finally {
+      setSavingFilters(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -63,23 +131,107 @@ export function WatchlistPage({ refreshKey, onMutated }: Props) {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-bold tracking-tight text-slate-900">Watchlist</h1>
-        <button
-          onClick={() =>
-            setEditing({
-              priority: "A",
-              company: "",
-              program: "",
-              location: "",
-              track: "",
-              link: "",
-              status: "Watching",
-            })
-          }
-          className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-blue-700"
-        >
-          <Plus className="h-4 w-4" /> Add Program
-        </button>
+        <div className="flex flex-wrap gap-2">
+          {(!editingFilters || scanning) && <button type="button" onClick={scanPrograms} disabled={loading || scanning || !!adding || savingFilters}
+            title="Find upcoming programs using your saved roles and locations, and check watched programs"
+            className="primary text-sm disabled:opacity-60">
+            {scanning ? <Loader2 size={16} className="animate-spin" /> : <Search size={16} />}
+            {scanning ? "Scanning…" : "Scan programs"}
+          </button>}
+          <button
+            onClick={() =>
+              setEditing({
+                priority: "A",
+                company: "",
+                program: "",
+                location: "",
+                track: "",
+                link: "",
+                status: "Watching",
+              })
+            }
+            className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <Plus className="h-4 w-4" /> Add Program
+          </button>
+        </div>
       </div>
+
+      {scan.filters && scan.job_filters && (
+        <ProgramSearch filters={scan.filters} jobs={scan.job_filters} onSave={saveFilters}
+          onEdit={setEditingFilters} busy={scanning || savingFilters || !!adding} />
+      )}
+      {error && <p role="alert" className="text-sm text-rose-800">{error}</p>}
+      {scan.checked_at && (
+        <div className="space-y-2">
+          {!!scan.failures?.length && (
+            <p className="text-xs text-amber-800">Could not verify {scan.failures.join(", ")}. Saved statuses unchanged for these sources.</p>
+          )}
+          {scan.suggestions.length > 0 ? (
+            <section className="sheet">
+              <button type="button" className="bar w-full px-4 py-3" aria-expanded={expanded}
+                onClick={() => setExpanded(!expanded)}>
+                <span className="text-sm font-semibold text-slate-900">Programs to watch ({scan.suggestions.length})</span>
+                <span className="link">{expanded ? "Hide" : "Show"}</span>
+              </button>
+              {expanded && (scan.suggestions.length > PAGE_SIZE || query) && (
+                <div className="filters px-4 pb-3">
+                  <input type="search" aria-label="Filter suggested programs" placeholder="Filter by employer, program or location"
+                    value={query} onChange={e => { setQuery(e.target.value); setPage(0); }} />
+                </div>
+              )}
+              {expanded && matches.length === 0 && <p className="empty">No matching programs.</p>}
+              {expanded && matches.length > 0 && (
+                <table className="records border-t border-slate-200">
+                  <thead><tr>
+                    <th>Employer &amp; Program</th><th>Expected</th><th>Location</th><th>Match</th>
+                    <th><span className="sr-only">Watch</span></th>
+                  </tr></thead>
+                  <tbody>
+                    {matches.slice(start, start + PAGE_SIZE).map((program) => (
+                      <tr key={program.link}>
+                        <td>
+                          <div className="font-semibold text-slate-900">{program.company}</div>
+                          <a className="link" href={program.link} target="_blank" rel="noreferrer">
+                            {program.program} <ExternalLink size={13} className="shrink-0" />
+                          </a>
+                        </td>
+                        <td><OpeningDate opening={program.opening} /></td>
+                        <td>{program.location}</td>
+                        <td>
+                          {program.match_kind === "related" ? "Related field" : "Role"}
+                          {program.pathway && <div className="text-xs text-slate-500">Training pathway</div>}
+                          {program.forecast && (
+                            <div className="text-xs text-slate-500" title="A directory predicts another round. The employer has not confirmed an opening.">
+                              Directory forecast
+                            </div>
+                          )}
+                        </td>
+                        <td className="text-right">
+                          <button className="link" disabled={!!adding || scanning} onClick={() => watch(program)}
+                            aria-label={"Watch " + program.company + " " + program.program}>
+                            {adding === program.link ? <Loader2 className="animate-spin" size={15} /> : <BookmarkPlus size={15} />} Watch
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              {expanded && matches.length > PAGE_SIZE && (
+                <footer className="bar pager">
+                  <span>{start + 1}–{Math.min(start + PAGE_SIZE, matches.length)} of {matches.length}</span>
+                  <div className="flex gap-4">
+                    <button className="link disabled:opacity-40" disabled={!current} onClick={() => setPage(current - 1)}>Previous</button>
+                    <button className="link disabled:opacity-40" disabled={start + PAGE_SIZE >= matches.length}
+                      onClick={() => setPage(current + 1)}>Next</button>
+                  </div>
+                </footer>
+              )}
+            </section>
+          ) : expanded && !scan.filters_changed && !scan.failures?.length && <p className="text-sm text-slate-600">No more upcoming programs match your saved roles and locations.</p>}
+        </div>
+      )}
 
       {loading ? (
         <div className="flex h-48 items-center justify-center text-slate-400">
@@ -87,7 +239,7 @@ export function WatchlistPage({ refreshKey, onMutated }: Props) {
         </div>
       ) : items.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white py-14 text-center text-sm text-slate-500">
-          No watchlist programs found.
+          {scan.suggestions.length ? "Select Watch to track a program here." : "No programs on your watchlist."}
         </div>
       ) : (
         <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xs">
@@ -113,9 +265,9 @@ export function WatchlistPage({ refreshKey, onMutated }: Props) {
                       <div className="font-semibold text-slate-900">{item.company}</div>
                       <div className="flex items-center gap-2 text-sm text-slate-700">
                         {item.program}
-                        {item.link && (
+                        {(item.posting_link || item.link) && (
                           <a
-                            href={item.link}
+                            href={item.posting_link || item.link}
                             target="_blank"
                             rel="noreferrer"
                             onClick={(event) => event.stopPropagation()}
@@ -130,7 +282,12 @@ export function WatchlistPage({ refreshKey, onMutated }: Props) {
                     <td className="px-3 py-3">
                       <OpeningDate opening={item.opening} />
                     </td>
-                    <td className="px-3 py-3"><OpeningStatus program={item} /></td>
+                    <td className="px-3 py-3">
+                      <OpeningStatus program={item} />
+                      {scan.manual_ids?.includes(item.id) && (
+                        <span className="ml-2 text-xs text-slate-500" title="No supported program page or matching employer board">Manual</span>
+                      )}
+                    </td>
                     <td className="px-3 py-3 text-xs text-slate-700">
                       {item.location || "—"}
                     </td>

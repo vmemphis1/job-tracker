@@ -207,6 +207,8 @@ def init_db(db_path: Path | None = None, seed_companies: bool = True) -> None:
             ("jobs", "detail_loaded", "INTEGER NOT NULL DEFAULT 0"),
             ("watchlist_items", "closes_date", "TEXT NOT NULL DEFAULT ''"),
             ("watchlist_items", "confirmed_open_date", "TEXT"),
+            ("watchlist_items", "checked_at", "TEXT"),
+            ("watchlist_items", "posting_link", "TEXT"),
             ("watchlist_items", "previous_open_date", "TEXT"),
             ("watchlist_items", "previous_open_source", "TEXT NOT NULL DEFAULT ''"),
             ("companies", "targeted", "INTEGER NOT NULL DEFAULT 0"),

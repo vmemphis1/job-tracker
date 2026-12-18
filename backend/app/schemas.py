@@ -164,11 +164,7 @@ class WatchlistOpening(BaseModel):
     source: str = ""
 
 
-class WatchlistOut(WatchlistBase):
-    id: int
-    created_at: str
-    updated_at: str
-
+class WatchlistSuggestion(WatchlistBase):
     @computed_field
     @property
     def opening(self) -> WatchlistOpening | None:
@@ -184,6 +180,14 @@ class WatchlistOut(WatchlistBase):
         if estimate < today:
             return None
         return WatchlistOpening(date=estimate, kind="estimated", source=self.previous_open_source)
+
+
+class WatchlistOut(WatchlistSuggestion):
+    id: int
+    checked_at: str | None = None
+    posting_link: str | None = None
+    created_at: str
+    updated_at: str
 
 
 class WatchlistPromoteRequest(BaseModel):
@@ -274,16 +278,26 @@ class ScheduleConfig(BaseModel):
     auto_assess_ai: bool = False
 
 
-class ScanFilters(BaseModel):
+class SearchScope(BaseModel):
     roles: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]] = Field(
         default_factory=list, max_length=20,
     )
     location: str = Field(default="", max_length=160)
+    include_related_titles: bool = False
+
+
+class ProgramFilters(SearchScope):
+    follow_job_scan: bool = True
+    include_forecasts: bool = True
+    include_pathways: bool = True
+    include_broad_locations: bool = True
+
+
+class ScanFilters(SearchScope):
     experience: Literal["graduate", "entry_level", "experienced", "any"] = "any"
     min_annual_pay: int | None = Field(default=None, ge=1, le=100_000_000)
     currency: Literal["AUD", "USD", "GBP", "EUR", "CAD", "NZD", "SGD", "INR"] | None = None
     include_unknown_pay: bool = True
-    include_related_titles: bool = False
     include_unknown_experience: bool = False
 
     @field_validator("experience", mode="before")

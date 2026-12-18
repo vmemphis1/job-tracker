@@ -14,20 +14,19 @@ from app.config import FRONTEND_DIST_DIR
 from app.database import init_db
 from app.routers import companies, dashboard, excel, jobs, resume, scans, settings, watchlist
 from app.services.scheduler import scan_manager
+from app.services.program_scan import monitor
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db()
-    task = asyncio.create_task(scan_manager.scheduler_loop())
+    tasks = [asyncio.create_task(scan_manager.scheduler_loop()), asyncio.create_task(monitor())]
     try:
         yield
     finally:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 app = FastAPI(

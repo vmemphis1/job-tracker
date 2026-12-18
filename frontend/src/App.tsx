@@ -89,6 +89,7 @@ export default function App() {
         setScanStatus(data.scan_status);
         if (
           data.last_scan?.id !== dashboard?.last_scan?.id ||
+          data.watchlist_updated !== dashboard?.watchlist_updated ||
           data.kpis.available_count !== dashboard?.kpis.available_count ||
           data.kpis.recent_count !== dashboard?.kpis.recent_count
         ) {

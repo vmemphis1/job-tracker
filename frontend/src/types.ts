@@ -91,6 +91,8 @@ export interface WatchlistOpening {
 
 export interface WatchlistItem {
   id: number;
+  checked_at: string | null;
+  posting_link: string | null;
   priority: Priority;
   company: string;
   program: string;
@@ -109,6 +111,32 @@ export interface WatchlistItem {
   notes: string;
   created_at: string;
   updated_at: string;
+}
+
+export type ProgramScope = Pick<ScanFilters, "roles" | "location" | "include_related_titles">;
+export interface ProgramFilters extends ProgramScope {
+  follow_job_scan: boolean;
+  include_forecasts: boolean;
+  include_pathways: boolean;
+  include_broad_locations: boolean;
+}
+
+export interface ProgramScan {
+  filters?: ProgramFilters;
+  job_filters?: ProgramScope;
+  filters_changed?: boolean;
+  checked_at?: string;
+  scanned_at?: string;
+  manual_ids?: number[];
+  checked?: number;
+  opened?: number;
+  failures?: string[];
+  suggestions: Array<Pick<WatchlistItem, "company" | "program" | "location" | "link" | "opening"
+    | "confirmed_open_date" | "previous_open_date" | "previous_open_source" | "closes_date"> & {
+      forecast?: boolean;
+      pathway?: boolean;
+      match_kind?: "direct" | "related";
+    }>;
 }
 
 export interface EmployerPreference {
@@ -268,6 +296,7 @@ export interface DeadlineItem {
 }
 
 export interface DashboardData {
+  watchlist_updated: string | null;
   kpis: {
     available_count: number;
     recent_count: number;

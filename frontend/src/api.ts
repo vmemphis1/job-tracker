@@ -8,6 +8,8 @@ import type {
   Job,
   LlmConfig,
   Priority,
+  ProgramFilters,
+  ProgramScan,
   ScanFilters,
   ScanRun,
   ScanStatus,
@@ -135,6 +137,10 @@ export const api = {
   deleteJob: (id: number) => request<void>(`/api/jobs/${id}`, { method: "DELETE" }),
 
   // Watchlist
+  programScan: () => request<ProgramScan>("/api/watchlist/scan"),
+  saveProgramFilters: (filters: ProgramFilters) =>
+    request<ProgramScan>("/api/watchlist/scan/filters", { method: "PUT", body: JSON.stringify(filters) }),
+  scanPrograms: () => request<ProgramScan>("/api/watchlist/scan", { method: "POST" }),
   listWatchlist: (params: { status?: string; priority?: string; q?: string } = {}) =>
     request<WatchlistItem[]>(`/api/watchlist${qs(params)}`),
 
