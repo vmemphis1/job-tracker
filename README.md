@@ -129,6 +129,18 @@ Open **http://127.0.0.1:8000**.
 ```
 Frontend runs at **http://localhost:5173** and proxies `/api` requests to FastAPI on **http://127.0.0.1:8000**.
 
+### 3. Mac App
+
+To open Job Tracker like any other app, without keeping a Terminal window open, double-click **`install-app.command`** in the project folder once. It adds Job Tracker to the Applications folder in your home folder and opens it.
+
+After that, open it from Spotlight or the Dock. It starts the server in the background and opens **http://127.0.0.1:8000** in your browser when it's ready. Click the Dock icon to bring the page back if you close it. When you're finished, right-click the Dock icon and choose **Quit**, and the server stops too.
+
+- Each start checks the backend's Python packages with `uv`, and builds the interface again if its files have changed, so it stays up to date after you pull new code.
+- The app doesn't read API keys from your shell profile. Enter them in **Settings** instead, which keeps them in your Mac's Keychain.
+- If something goes wrong, the app shows a message with a **Show Log** button. The log is kept in `~/Library/Logs/Job Tracker.log`.
+- The first time it opens, your Mac may ask whether Job Tracker can use the folder the project is in. Choose **Allow**.
+- If you move or rename the project folder, double-click `install-app.command` again.
+
 ---
 
 ## Importing Data & Excel Backups
