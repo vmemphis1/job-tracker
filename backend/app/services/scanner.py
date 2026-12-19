@@ -634,6 +634,8 @@ def scan_job_boards(
             postings = fetcher() if company["ats"] == "feed" else fetcher(company)
             return company, postings, None
         except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 429 and company["ats"] == "workday":
+                return company, [], "Workday rate limit (HTTP 429). Board check deferred until a later scan."
             return company, [], f"Board unavailable (HTTP {exc.response.status_code})"
         except Exception as exc:  # noqa: BLE001
             return company, [], str(exc)

@@ -112,3 +112,39 @@ def test_workday_uses_complete_country_snapshot_and_resolves_multi_city(monkeypa
     job, = result["flagged"]
     assert job["link"].endswith("/job/au/grad_1")
     assert job["description"] == "New graduates welcome"
+
+
+@pytest.mark.parametrize("delay, offsets", [("3", [0, 1, 1]), ("120", [0, 1])])
+def test_workday_rate_limit_mid_page(monkeypatch, delay, offsets):
+    from types import SimpleNamespace
+
+    waits = []
+    monkeypatch.setattr(boards, "time", SimpleNamespace(monotonic=lambda: sum(waits), sleep=waits.append))
+    monkeypatch.setitem(boards._workday_requests, "cba", boards.WorkdayRequests())
+    pages = []
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200)
+        index = json.loads(request.content)["offset"]
+        pages.append(index)
+        if len(pages) == 2:
+            return httpx.Response(429, headers={"Retry-After": delay})
+        return httpx.Response(200, json={"total": 2, "jobPostings": [{
+            "title": "Analyst", "locationsText": "Sydney", "externalPath": f"/job/au/{index}",
+        }]})
+
+    monkeypatch.setattr(boards, "board_client", lambda: httpx.Client(transport=httpx.MockTransport(respond)))
+    company = {"id": 1, "name": "Commonwealth Bank", "ats": "workday", "token": "cba"}
+    result = scanner.scan_job_boards([company], set(), filters=ScanFilters(roles=["Nurse"]))
+    assert pages == offsets
+    if delay == "3":
+        assert waits[-1] == 3
+        assert not result["errors"]
+        assert len(result["live_boards"]["workday:cba:"]) == 2
+    else:
+        assert "429" in result["errors"][0]["error"]
+        assert "workday:cba:" not in result["live_boards"]
+        with pytest.raises(ValueError, match="rate limit"):
+            boards.fetch_workday(company)
+        assert pages == offsets

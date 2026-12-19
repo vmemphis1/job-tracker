@@ -4,8 +4,12 @@ from __future__ import annotations
 import json
 import re
 import threading
-from datetime import datetime
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
+
+import httpx
 
 from app.job_locations import with_country
 from app.services.board_http import board_client, fetch_board, strip_html
@@ -124,19 +128,66 @@ def workday_urls(token: str) -> tuple[str, str]:
 _workday_lock = threading.Lock()
 
 
+def _retry_delay(value: str, fallback: float) -> float:
+    try:
+        if value.isdecimal():
+            return float(value)
+        when = parsedate_to_datetime(value)
+        return max(0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return fallback
+
+
+class WorkdayRequests:
+    """Share each employer's cooldown across listings, details and subsequent scans."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.next_request = 0.0
+
+    def run(self, request, *args, **kwargs):
+        with self.lock:
+            budget = 10.0
+            for attempt, fallback in enumerate((2, 5, 30)):
+                delay = self.next_request - time.monotonic()
+                if delay > budget:
+                    raise ValueError("Workday rate limit. Board check deferred until a later scan.")
+                if delay > 0:
+                    time.sleep(delay)
+                    budget -= delay
+                self.next_request = time.monotonic() + 0.5
+                try:
+                    return request(*args, **kwargs)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code != 429:
+                        raise
+                    retry = _retry_delay(exc.response.headers.get("Retry-After", "").strip(), fallback)
+                    self.next_request = time.monotonic() + max(retry, fallback)
+                    if attempt == 2 or retry > budget:
+                        raise
+
+
+_workday_requests = {token: WorkdayRequests() for token in WORKDAY_SITES}
+
+
+def _workday_page(client, method, url, **kwargs):
+    return client.request(method, url, **kwargs).raise_for_status()
+
+
 def fetch_workday(company: dict[str, Any]) -> list[dict]:
     site, api = workday_urls(company["token"])
+    requests = _workday_requests[company["token"]]
     jobs: dict[str, dict] = {}
     with _workday_lock, board_client() as client:
         client.headers["Accept"] = "application/json"
-        client.get(site).raise_for_status()  # Establish the site's public session.
+        requests.run(_workday_page, client, "GET", site)
         total = None
         while total is None or len(jobs) < total:
-            response = client.post(api + "/jobs", headers={"Referer": site}, json={
+            response = requests.run(_workday_page, client, "POST", api + "/jobs", headers={"Referer": site}, json={
                 "appliedFacets": {"locationCountry": [WORKDAY_AU]},
                 "offset": len(jobs), "limit": 20, "searchText": "",
             })
-            data = response.raise_for_status().json()
+            data = response.json()
             if total is None:  # Subsequent pages may return zero for total.
                 total = int(data["total"])
             if total > 0 and not data["jobPostings"]:
@@ -160,7 +211,7 @@ def workday_detail(token: str, path: str) -> dict:
     if not path.startswith("/job/") or ".." in path.split("/") or any(c in path for c in "?#\\"):
         raise ValueError("Invalid Workday posting path")
     _, api = workday_urls(token)
-    info = fetch_board(api + path)["jobPostingInfo"]
+    info = _workday_requests[token].run(fetch_board, api + path)["jobPostingInfo"]
     locations = [info.get("location"), *(info.get("additionalLocations") or [])]
     return {
         "desc": strip_html(info.get("jobDescription")),
