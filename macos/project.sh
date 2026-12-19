@@ -11,7 +11,7 @@ HEALTH_URL="http://127.0.0.1:8000/api/health"
 HEALTH_MATCH='"status":"ok"'
 
 # Settings from your Terminal that install-app.command copies into the app.
-SAVE_VARS="JOB_TRACKER_DATA_DIR JOB_TRACKER_DB_PATH"
+SAVE_VARS="JOB_TRACKER_DATA_DIR JOB_TRACKER_DB_PATH EXTRA_ALLOWED_HOSTS"
 
 prepare() {
   if command -v uv >/dev/null 2>&1; then
@@ -62,3 +62,7 @@ serve() {
   cd backend || fail "Couldn't open the backend folder."
   exec .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port "$PORT"
 }
+
+# On a Raspberry Pi, pi/install.sh installs these first. Poppler is for the PDF resume checks.
+PI_NEEDS="node uv"
+PI_APT="poppler-utils"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
@@ -39,6 +40,10 @@ app = FastAPI(
 LOCAL_ORIGINS = {
     f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (8000, 5173, 3000)
 }
+# EXTRA_ALLOWED_HOSTS adds names this server may be reached by, separated by commas, for example
+# a Raspberry Pi's Tailscale names. pi/install.sh sets it.
+EXTRA_HOSTS = [h.strip() for h in os.environ.get("EXTRA_ALLOWED_HOSTS", "").split(",") if h.strip()]
+LOCAL_ORIGINS |= {f"http://{host}:8000" for host in EXTRA_HOSTS}
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -66,7 +71,7 @@ app.add_middleware(
 
 # Only answer requests addressed to this machine. This defeats DNS rebinding, where a website points its
 # own domain name at 127.0.0.1 so that the browser lets its scripts read this server's responses.
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", *EXTRA_HOSTS])
 
 app.include_router(dashboard.router)
 app.include_router(jobs.router)
