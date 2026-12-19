@@ -153,7 +153,7 @@ bash pi/install.sh
 
 The script installs what Job Tracker needs and sets up Tailscale if it isn't there yet. If the Pi isn't signed in to Tailscale, it shows a link. Open the link on any device and sign in. Then it starts Job Tracker as a service that starts by itself whenever the Pi turns on, and shares port 8000 with your Tailscale network only. When it's finished, it shows the address to open, such as `http://raspberrypi:8000/`.
 
-- To bring your jobs across, stop the service with `sudo systemctl stop job-tracker`, copy `data/job_tracker.db` into the project's `data` folder on the Pi, then start it again with `sudo systemctl start job-tracker`.
+- To bring your jobs across, first quit Job Tracker on your Mac, so everything is saved into one file. Then stop the service on the Pi with `sudo systemctl stop job-tracker`, copy `data/job_tracker.db` into the project's `data` folder on the Pi, then start it again with `sudo systemctl start job-tracker`.
 - The Pi has no keychain, so API keys you enter in **Settings** are kept in the database file, which only your user can read.
 - Scheduled scans keep running while the Pi is on.
 - To see what the service is doing, run `journalctl -fu job-tracker` on the Pi.
@@ -177,6 +177,7 @@ The script installs what Job Tracker needs and sets up Tailscale if it isn't the
 |---|---|---|
 | `JOB_TRACKER_DATA_DIR` | `./data` | Directory where SQLite database files are stored |
 | `JOB_TRACKER_DB_PATH` | `./data/job_tracker.db` | Override path to the SQLite database file |
+| `EXTRA_ALLOWED_HOSTS` | *(unset)* | Extra names the server answers to, separated by commas. The Raspberry Pi setup sets this to the Pi's Tailscale names. |
 | `ADZUNA_APP_ID` and `ADZUNA_APP_KEY` | *(unset)* | Optional Adzuna credentials. Set both to override Settings → Sources. |
 | `OPENAI_API_KEY` | *(unset)* | Optional fallback API key when using OpenAI / OpenAI-compatible AI assessment |
 | `ANTHROPIC_API_KEY` | *(unset)* | Optional fallback API key when using Anthropic AI assessment |
@@ -190,7 +191,7 @@ The script installs what Job Tracker needs and sets up Tailscale if it isn't the
 
 Job Tracker runs on your machine, but other websites open in your browser can still try to reach it. The server:
 
-- listens only on `127.0.0.1` and answers only requests addressed to `127.0.0.1` or `localhost`, which defeats DNS rebinding;
+- listens only on `127.0.0.1` and answers only requests addressed to `127.0.0.1`, `localhost` or a name listed in `EXTRA_ALLOWED_HOSTS`, which defeats DNS rebinding;
 - refuses any request that changes data (`POST`, `PUT`, `PATCH`, `DELETE`) from another website's origin, so a page cannot import a workbook, delete jobs or start a scan;
 - serves only files inside `frontend/dist`;
 - treats AI keys as write-only, stores them in the system keychain, and sends the Gemini key in a header rather than the URL;
