@@ -62,3 +62,7 @@ serve() {
   cd backend || fail "Couldn't open the backend folder."
   exec .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port "$PORT"
 }
+
+# On a Raspberry Pi, pi/install.sh installs these first. Poppler is for the PDF resume checks.
+PI_NEEDS="node uv"
+PI_APT="poppler-utils"

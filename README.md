@@ -141,6 +141,25 @@ After that, open it from Spotlight or the Dock. It starts the server in the back
 - The first time it opens, your Mac may ask whether Job Tracker can use the folder the project is in. Choose **Allow**.
 - If you move or rename the project folder, double-click `install-app.command` again.
 
+### 4. Raspberry Pi
+
+You can run Job Tracker on a Raspberry Pi and use it from your other devices over [Tailscale](https://tailscale.com). It needs the 64-bit version of Raspberry Pi OS. On the Pi, open Terminal and run:
+
+```bash
+git clone https://github.com/vmemphis1/job-tracker.git
+cd job-tracker
+bash pi/install.sh
+```
+
+The script installs what Job Tracker needs and sets up Tailscale if it isn't there yet. If the Pi isn't signed in to Tailscale, it shows a link. Open the link on any device and sign in. Then it starts Job Tracker as a service that starts by itself whenever the Pi turns on, and shares port 8000 with your Tailscale network only. When it's finished, it shows the address to open, such as `http://raspberrypi:8000/`.
+
+- To bring your jobs across, stop the service with `sudo systemctl stop job-tracker`, copy `data/job_tracker.db` into the project's `data` folder on the Pi, then start it again with `sudo systemctl start job-tracker`.
+- The Pi has no keychain, so API keys you enter in **Settings** are kept in the database file, which only your user can read.
+- Scheduled scans keep running while the Pi is on.
+- To see what the service is doing, run `journalctl -fu job-tracker` on the Pi.
+- To update, run `git pull` in the project folder, then `bash pi/install.sh` again.
+- To stop it for good, run `sudo systemctl disable --now job-tracker` and `sudo tailscale serve --tcp 8000 off`.
+
 ---
 
 ## Importing Data & Excel Backups
