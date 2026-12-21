@@ -846,3 +846,29 @@ def test_scan_reports_applications_without_duplicating_or_hiding_new_rounds(tmp_
         "https://example.org/jobs/2", "https://example.org/jobs/3",
     }
     assert len(client.get("/api/jobs?view=applications").json()) == 2
+
+
+def test_restart_clears_only_pending_new_finds(tmp_path, monkeypatch):
+    client = _make_client(tmp_path, monkeypatch)
+    with db.db_session() as conn:
+        for key, bucket, status, applied in [
+            ("pending", "new_find", "Not started", None),
+            ("listing", "tracked", "Not started", None),
+            ("skipped", "new_find", "Skipped", None),
+            ("application", "tracked", "Applied", "2026-10-01"),
+            ("returned", "new_find", "Not started", "2026-10-01"),
+        ]:
+            conn.execute(
+                """INSERT INTO jobs (dedupe_key, company, role, bucket, status, applied_at, created_at, updated_at)
+                   VALUES (?, 'Company', 'Graduate', ?, ?, ?, '2026-10-01', '2026-10-01')""",
+                (key, bucket, status, applied),
+            )
+            conn.execute("INSERT INTO seen_keys (kind, key, first_seen_date) VALUES ('job', ?, '2026-10-01')", (key,))
+    with client:
+        with db.db_session() as conn:
+            assert dict(conn.execute("SELECT dedupe_key, bucket FROM jobs")) == {
+                "listing": "tracked", "skipped": "new_find", "application": "tracked", "returned": "archived",
+            }
+            assert {row[0] for row in conn.execute("SELECT key FROM seen_keys")} == {
+                "listing", "skipped", "application", "returned",
+            }

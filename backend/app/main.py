@@ -11,7 +11,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import FRONTEND_DIST_DIR
-from app.database import init_db
+from app.database import db_session, init_db
+from app.services.lifecycle import clear_new_finds
 from app.routers import companies, dashboard, excel, jobs, resume, scans, settings, watchlist
 from app.services.scheduler import scan_manager
 from app.services.program_scan import monitor
@@ -20,6 +21,8 @@ from app.services.program_scan import monitor
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db()
+    with db_session() as conn:
+        clear_new_finds(conn)
     tasks = [asyncio.create_task(scan_manager.scheduler_loop()), asyncio.create_task(monitor())]
     try:
         yield
