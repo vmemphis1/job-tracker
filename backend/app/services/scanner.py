@@ -5,6 +5,7 @@ import html
 import re
 import threading
 import urllib.parse
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -608,6 +609,7 @@ def scan_job_boards(
     applications: list[dict[str, Any]] | None = None,
     saved_jobs: list[dict[str, Any]] | None = None,
     preferences: dict[str, str] | None = None,
+    progress: Callable[[str, int, int], None] | None = None,
 ) -> dict[str, Any]:
     compiled = CompiledScanFilters(filters or ScanFilters(), title_query)
     enabled_companies = sorted((c for c in companies if c.get("enabled", True)), key=lambda c: c["ats"] == "feed")
@@ -640,8 +642,28 @@ def scan_job_boards(
         except Exception as exc:  # noqa: BLE001
             return company, [], str(exc)
 
+    def track(phase, task, total):
+        # Count workers as they finish, but process results in the original order
+        # so official boards still take precedence over directory feeds.
+        if not progress:
+            return task
+        lock = threading.Lock()
+        completed = 0
+        progress(phase, completed, total)
+
+        def counted(item):
+            nonlocal completed
+            result = task(item)
+            with lock:
+                completed += 1
+                progress(phase, completed, total)
+            return result
+
+        return counted
+
     with cf.ThreadPoolExecutor(max_workers=workers) as ex:
-        for company, postings, err in ex.map(run_company, enabled_companies):
+        fetch = track("boards", run_company, len(enabled_companies))
+        for company, postings, err in ex.map(fetch, enabled_companies):
             feed = company["ats"] == "feed"
             if feed:
                 sources.append({"name": company["name"], "count": None if err else len(postings),
@@ -756,7 +778,8 @@ def scan_job_boards(
     with cf.ThreadPoolExecutor(max_workers=12) as ex:
         merged: set[str] = set()
         reported: set[tuple[str, str]] = set()
-        for r, result, error in ex.map(evaluate, matched_results):
+        review = track("review", evaluate, len(matched_results))
+        for r, result, error in ex.map(review, matched_results):
             if error:
                 provider, token, _ = r["detail_request"]
                 origin = token if provider == "page" else r["company"]

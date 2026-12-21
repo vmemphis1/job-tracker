@@ -126,17 +126,6 @@ export function ScansPage({ scanStatus, search, onSearchChange, refreshKey, onSc
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800">{msg}</div>
       )}
 
-      {/* Live Scan Status */}
-      {scanStatus.is_running && (
-        <div className="flex items-center gap-3 rounded-2xl border border-blue-200 bg-blue-50 px-5 py-4 text-sm text-blue-900">
-          <Loader2 className="h-5 w-5 animate-spin text-blue-600 shrink-0" />
-          <div>
-            <div className="font-semibold">Scan in progress</div>
-            <div className="text-xs text-blue-700">{scanStatus.message}</div>
-          </div>
-        </div>
-      )}
-
       {/* Run Controls + Schedule */}
       <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         {/* Manual Trigger */}

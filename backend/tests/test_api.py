@@ -849,8 +849,25 @@ def test_scan_reports_applications_without_duplicating_or_hiding_new_rounds(tmp_
 
 
 def test_restart_clears_only_pending_new_finds(tmp_path, monkeypatch):
+    from threading import Event
+    from app.services.scanner import FETCHERS
+
     client = _make_client(tmp_path, monkeypatch)
+    release = Event()
+
+    def fetch(company):
+        if company["id"] == 1:
+            release.wait(5)
+        return []
+
+    monkeypatch.setitem(FETCHERS, "greenhouse", fetch)
+    monkeypatch.setattr("app.services.scheduler.scan_companies", lambda conn: [
+        {"id": i, "ats": "greenhouse", "name": str(i), "token": str(i), "targeted": False} for i in (1, 2)
+    ])
     with db.db_session() as conn:
+        db.save_setting(conn, "scan_filters", {"roles": ["Teacher"], "location": "Brisbane"})
+        conn.execute("""INSERT INTO scan_runs (started_at, finished_at, status, trigger)
+                        VALUES ('2026-01-01T01:00:00Z','2026-01-01T01:01:00Z','completed','manual')""")
         for key, bucket, status, applied in [
             ("pending", "new_find", "Not started", None),
             ("listing", "tracked", "Not started", None),
@@ -865,6 +882,24 @@ def test_restart_clears_only_pending_new_finds(tmp_path, monkeypatch):
             )
             conn.execute("INSERT INTO seen_keys (kind, key, first_seen_date) VALUES ('job', ?, '2026-10-01')", (key,))
     with client:
+        try:
+            for _ in range(100):
+                status = client.get("/api/scans/status").json()
+                if status["completed"] == 1:
+                    break
+                time.sleep(0.01)
+            assert status["phase"] == "boards" and status["total"] == 2 and status["completed"] == 1
+            assert 0 < status["remaining_seconds"] <= 60
+        finally:
+            release.set()
+        for _ in range(100):
+            if not client.get("/api/scans/status").json()["is_running"]:
+                break
+            time.sleep(0.01)
+        startup, previous = client.get("/api/scans").json()
+        assert startup["trigger"] == "startup" and startup["status"] == "completed"
+        assert startup["summary"]["filters"]["roles"] == ["Teacher"]
+        assert startup["summary"]["filters"]["location"] == "Brisbane"
         with db.db_session() as conn:
             assert dict(conn.execute("SELECT dedupe_key, bucket FROM jobs")) == {
                 "listing": "tracked", "skipped": "new_find", "application": "tracked", "returned": "archived",

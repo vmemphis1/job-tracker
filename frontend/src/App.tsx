@@ -27,6 +27,31 @@ import { ScansPage } from "./pages/ScansPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { WatchlistPage } from "./pages/WatchlistPage";
 
+function duration(seconds: number) {
+  const minutes = Math.floor(seconds / 60);
+  return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
+}
+
+function ScanProgress({ status }: { status: ScanStatus }) {
+  const { completed = 0, total = 0, elapsed_seconds = 0, remaining_seconds, phase_seconds } = status;
+  return (
+    <section aria-label="Scan progress" className="mb-5 rounded border border-slate-200 bg-white px-4 py-3">
+      <div className="bar">
+        <span className="font-semibold text-slate-900">
+          {status.message}{total > 0 && ` · ${completed.toLocaleString()} of ${total.toLocaleString()}`}
+        </span>
+        <span className="tabular-nums">
+          {duration(elapsed_seconds)} elapsed
+          {remaining_seconds ? ` · About ${duration(remaining_seconds)} left`
+            : phase_seconds ? ` · About ${duration(phase_seconds)} left in this step` : ""}
+        </span>
+      </div>
+      <progress aria-label={status.message} className="mt-2 block h-1.5 w-full accent-blue-800"
+        value={total ? completed : undefined} max={total || 1} />
+    </section>
+  );
+}
+
 export default function App() {
   const [tab, setTab] = useState<NavTab>("dashboard");
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
@@ -220,7 +245,7 @@ export default function App() {
               <Play className="h-3.5 w-3.5 fill-current" />
             )}
             <span className="truncate">
-              {scanStatus.is_running ? scanStatus.phase + "..." : "Run scan"}
+              {scanStatus.is_running ? "Scanning…" : "Run scan"}
             </span>
           </button>
         </div>
@@ -229,6 +254,7 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 min-w-0 overflow-y-auto">
         <div className="mx-auto max-w-7xl px-6 py-7 lg:px-8">
+          {scanStatus.is_running && <ScanProgress status={scanStatus} />}
           {tab === "dashboard" && (
             <DashboardPage
               data={dashboard}

@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from datetime import datetime
+from statistics import median
 from typing import Any
 
 from app.database import (
@@ -34,7 +36,19 @@ class ScanManager:
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
-            return dict(self.state)
+            status = dict(self.state)
+            if status["is_running"]:
+                now = time.monotonic()
+                elapsed = int(now - self._started)
+                status["elapsed_seconds"] = elapsed
+                if self._duration > elapsed:
+                    status["remaining_seconds"] = self._duration - elapsed
+                elif 0 < status["completed"] < status["total"]:
+                    phase_elapsed = now - self._phase_started
+                    if phase_elapsed >= 3:
+                        remaining = status["total"] - status["completed"]
+                        status["phase_seconds"] = max(1, round(phase_elapsed * remaining / status["completed"]))
+            return status
 
     def start_scan(self, req: ScanTriggerRequest, trigger: str = "manual") -> int:
         with self._lock:
@@ -42,6 +56,12 @@ class ScanManager:
                 raise RuntimeError("A scan is already running.")
             now = utc_now_iso()
             with db_session() as conn:
+                durations = [row[0] for row in conn.execute(
+                    """SELECT unixepoch(finished_at) - unixepoch(started_at) AS duration
+                       FROM scan_runs WHERE status='completed' AND include_jobs=1
+                       AND trigger!='dry_run' AND duration > 0 ORDER BY id DESC LIMIT 5"""
+                )]
+                self._duration = round(median(durations)) if durations else 0
                 cur = conn.execute(
                     """
                     INSERT INTO scan_runs (
@@ -61,8 +81,11 @@ class ScanManager:
                     save_setting(conn, "scan_filters", filters.model_dump())
                 req = req.model_copy(update={"filters": filters})
 
+            self._started = self._phase_started = time.monotonic()
             self.state.update({
                 "is_running": True,
+                "completed": 0,
+                "total": 0,
                 "run_id": run_id,
                 "phase": "starting",
                 "message": "Preparing scan...",
@@ -77,10 +100,15 @@ class ScanManager:
         thread.start()
         return run_id
 
-    def _set_phase(self, phase: str, message: str) -> None:
+    def _set_phase(self, phase: str, message: str, completed: int = 0, total: int = 0) -> None:
         with self._lock:
-            self.state["phase"] = phase
-            self.state["message"] = message
+            if self.state["phase"] != phase:
+                self._phase_started = time.monotonic()
+            self.state.update(phase=phase, message=message, completed=completed, total=total)
+
+    def _progress(self, phase: str, completed: int, total: int) -> None:
+        labels = {"boards": "Checking sources", "review": "Reviewing jobs", "ai": "Assessing jobs"}
+        self._set_phase(phase, labels[phase], completed, total)
 
     def _run_scan_worker(self, run_id: int, req: ScanTriggerRequest) -> None:
         log_lines: list[str] = []
@@ -135,8 +163,8 @@ class ScanManager:
             if req.include_jobs:
                 filters = req.filters or settings.scan_filters
                 feeds = sources(filters, credentials) if config.get("enabled", True) else []
-                self._set_phase("jobs", f"Checking {len(companies)} employer boards and {len(feeds)} other sources...")
                 job_result = scan_job_boards(
+                    progress=self._progress,
                     companies=[*companies, *feeds],
                     preferences=preferences,
                     saved_jobs=saved_jobs,
@@ -162,7 +190,7 @@ class ScanManager:
                 if job_result["exchange_rates"] is not None:
                     summary["exchange_rate_date"] = job_result["exchange_rates"].get("date")
                 if config.get("learn_boards", True) and not (req.dry_run or req.mark_seen_only) and job_result["candidates_to_verify"]:
-                    self._set_phase("jobs", "Verifying new employer boards...")
+                    self._set_phase("verify", "Verifying new employer boards")
                     discovered = verified_boards(job_result["candidates_to_verify"], registered)
                 log_lines.append(
                     f"{counts['postings']:,} postings from {summary['boards']} boards. "
@@ -175,8 +203,9 @@ class ScanManager:
                 # Optional AI enrichment on newly flagged jobs
                 use_ai = (req.auto_assess_ai or settings.llm_config.auto_assess_new_finds) and settings.llm_config.enabled
                 if use_ai and job_result["flagged"] and not req.mark_seen_only:
-                    self._set_phase("ai", f"Running AI assessment on {len(job_result['flagged'])} flagged roles...")
-                    for item in job_result["flagged"]:
+                    total = len(job_result["flagged"])
+                    self._progress("ai", 0, total)
+                    for index, item in enumerate(job_result["flagged"], 1):
                         try:
                             res = assess_job_with_llm(item, settings.search_profile, settings.llm_config)
                             item["priority"] = res.priority
@@ -190,6 +219,7 @@ class ScanManager:
                             summary["ai_assessed"] += 1
                         except Exception as exc:  # noqa: BLE001
                             summary["ai_errors"].append(f"{item['company']} — {item['role']}: {exc}")
+                        self._progress("ai", index, total)
 
                 for item in job_result["flagged"]:
                     summary["flagged_job_items"].append({
@@ -205,7 +235,7 @@ class ScanManager:
 
             # ---- Persist results (unless dry run)
             if not req.dry_run:
-                self._set_phase("saving", "Saving scan results to SQLite...")
+                self._set_phase("saving", "Saving results")
                 now = utc_now_iso()
                 today = local_today_iso()
                 with db_session() as conn:
@@ -294,6 +324,8 @@ class ScanManager:
                 self.state.update({
                     "is_running": False,
                     "phase": "idle",
+                    "completed": 0,
+                    "total": 0,
                     "message": "Scan completed" if status == "completed" else "Scan failed",
                 })
 

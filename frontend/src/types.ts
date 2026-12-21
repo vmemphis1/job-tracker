@@ -201,6 +201,11 @@ export interface AllSettings {
 }
 
 export interface ScanStatus {
+  completed?: number;
+  total?: number;
+  elapsed_seconds?: number;
+  remaining_seconds?: number;
+  phase_seconds?: number;
   is_running: boolean;
   run_id: number | null;
   phase: string;
