@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from app.job_locations import Place, country_name, describe, reach, read_places, state_name
 from app.schemas import ScanFilters
 from app.services.australian_boards import (
-    PAGEUP, SUCCESSFACTORS, directory_locations, field, pageup, smart_jobs, successfactors,
+    PAGEUP, SUCCESSFACTORS, directory_locations, field, pageup, pageup_board, smart_jobs, successfactors,
 )
 from app.services.board_http import board_client, fetch_board, search_in_rounds, strip_html
 from app.services.employer_boards import workday_board
@@ -142,7 +142,7 @@ def adzuna(
     country = country_name(next(code for code, pair in MARKETS.items() if pair[0] == market))
     with board_client() as client:
         # Credentials are query parameters. Never follow a redirect or expose a request URL in errors.
-        def search(query: tuple[str, dict, int]) -> tuple[list[dict], tuple[str, dict, int] | None]:
+        def search(query: tuple[str, dict, int]) -> tuple[list[dict], list[tuple[str, dict, int]]]:
             term, narrowed, page = query
             params = {"app_id": credentials[0], "app_key": credentials[1], "results_per_page": ADZUNA_ADS,
                       "sort_by": "date", "what": term, **narrowed}
@@ -155,11 +155,11 @@ def adzuna(
             except Exception:
                 raise ValueError("Adzuna search unavailable. Check your credentials and request quota.") from None
             if page * ADZUNA_ADS >= (found.get("count") or 0):
-                return jobs, None
+                return jobs, []
             if term and "title_only" not in narrowed:
                 # Too many ads mention these words somewhere. Read on through the ones that have them in the title.
-                return jobs, (term, {**narrowed, "title_only": term}, 1)
-            return jobs, (term, narrowed, page + 1)
+                return jobs, [(term, {**narrowed, "title_only": term}, 1)]
+            return jobs, [(term, narrowed, page + 1)]
 
         def collect(places: list[dict[str, str | int]], limit: int) -> list[dict]:
             return search_in_rounds(search, [(term, area, 1) for term in keywords or [""] for area in places], limit)
@@ -186,11 +186,10 @@ def sources(filters: ScanFilters, credentials: tuple[str, str] | None) -> list[d
     # A search without a country, such as Remote, uses the Australian sources.
     places = [place for term in filters.location.split(";") for place in read_places(term.strip()) or [Place()]]
     countries = {place.country for place in places}
-    keywords = search_keywords(filters)
     boards = []
 
-    def add(token, name, fetch, complete=False):
-        boards.append(dict(id="feed:" + token, ats="feed", token=token, name=name, fetch=fetch, complete=complete))
+    def add(token, name, fetch, complete=False, **details):
+        boards.append(dict(id="feed:" + token, ats="feed", token=token, name=name, fetch=fetch, complete=complete, **details))
 
     add("simplify", "Simplify New Grad", simplify)
     if countries & {None, "AU"}:
@@ -198,10 +197,11 @@ def sources(filters: ScanFilters, credentials: tuple[str, str] | None) -> list[d
             add(token, name + " · PageUp", partial(pageup, token), True)
         for token, (_, _, name) in SUCCESSFACTORS.items():
             add(token, name + " · SuccessFactors", partial(successfactors, token), True)
-        add("qld", "Queensland Smart Jobs", partial(smart_jobs, keywords))
+        add("qld", "Queensland Smart Jobs", partial(smart_jobs, filters.location), kept_as="qld " + filters.location)
         add("searchtern", "SearchTern Australia", searchtern)
         add("workopia", "Workopia Australia", workopia)
     if credentials:
+        keywords = search_keywords(filters)
         areas: dict[str, list[dict]] = {}
         for place in places:
             if (country := place.country or "AU") in MARKETS:
@@ -255,6 +255,8 @@ def board_from_link(link: str) -> tuple[str, str] | None:
         return None
     if token := workday_board(link):
         return "workday", token
+    if token := pageup_board(link):
+        return "pageup", token
     url = urlsplit(link)
     if personio := re.fullmatch(r"([a-z0-9-]+)\.jobs\.personio\.(?:de|com)", url.hostname):
         return "personio", personio[1]

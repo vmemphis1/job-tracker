@@ -40,7 +40,7 @@ def update_preference(payload: EmployerPreferenceUpdate) -> None:
         if not board:
             raise HTTPException(
                 status_code=422,
-                detail="Enter a link to a job board on Greenhouse, Lever, Ashby, SmartRecruiters, Personio or Workday.",
+                detail="Enter a link to a job board on Greenhouse, Lever, Ashby, SmartRecruiters, Personio, Workday or PageUp.",
             )
     now = utc_now_iso()
     with db_session() as conn:

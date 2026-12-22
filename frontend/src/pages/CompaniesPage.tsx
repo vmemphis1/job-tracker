@@ -278,7 +278,7 @@ export function CompaniesPage({ refreshKey, onMutated }: Props) {
                   className="mt-1 w-full rounded border border-slate-200 px-3 py-2"
                 />
                 <p id="board-link-help" className="mt-1 text-xs text-slate-600">
-                  Works with Greenhouse, Lever, Ashby, SmartRecruiters, Personio and Workday.
+                  Works with Greenhouse, Lever, Ashby, SmartRecruiters, Personio, Workday and PageUp.
                 </p>
               </div>
             )}

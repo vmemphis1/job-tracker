@@ -1,5 +1,6 @@
 """Things that keep a scan quick, and what must stay true while they do."""
 import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -70,6 +71,27 @@ def test_a_slow_site_does_not_hold_up_the_others():
         with pytest.raises(ZeroDivisionError):
             failure.result(timeout=5)
     assert max(most.values()) <= 2
+
+
+def test_only_a_few_pageup_lists_are_read_at_once(monkeypatch):
+    lock, active, most = threading.Lock(), Counter(), Counter()
+
+    def read(company):
+        with lock:
+            active[company["ats"]] += 1
+            most[company["ats"]] = max(most[company["ats"]], active[company["ats"]])
+        time.sleep(0.01)
+        with lock:
+            active[company["ats"]] -= 1
+        return []
+
+    for ats in ("pageup", "ashby"):
+        monkeypatch.setitem(scanner.FETCHERS, ats, read)
+    directory = source([], "sahealth") | {"fetch": lambda: read({"ats": "pageup"})}
+    lists = [board(ats, f"{number}/cw") for ats in ("pageup", "ashby") for number in range(12)]
+    found = scanner.scan_job_boards([directory, *lists], set())
+    assert len(found["company_stats"]) == 24 and not found["errors"]
+    assert most["pageup"] <= scanner.AT_ONCE
 
 
 @pytest.mark.parametrize("answers, requests, waits", [
@@ -174,6 +196,68 @@ def test_only_some_ads_are_downloaded_when_the_search_does_not_need_them(monkeyp
     # The jobs of a favourite employer go straight to Applications, so they are always complete.
     scan(ScanFilters(roles=["Nurse"]), preferences={"example": "favourite"})
     assert len(downloads) == 12
+
+
+def test_ads_that_the_search_does_not_need_hardly_hold_up_the_results(monkeypatch):
+    now, lists_read, downloads = [100], threading.Event(), []
+    monkeypatch.setattr(scanner, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(scanner, "AT_ONCE", 1)
+    all_lists_read = scanner.ScanDetails.all_lists_read
+    monkeypatch.setattr(scanner.ScanDetails, "all_lists_read", lambda details: all_lists_read(details) or lists_read.set())
+
+    def fetch(_, job_id):
+        lists_read.wait(0 if downloads else 5)
+        now[0] += 1  # Every ad takes a second.
+        return downloads.append(job_id) or "New graduates welcome"
+
+    monkeypatch.setattr(scanner, "fetch_description", fetch)
+    monkeypatch.setitem(scanner.FETCHERS, "smartrecruiters", lambda _: [
+        posting(str(number), title=f"Ward {number} Nurse", desc=None) for number in range(40)])
+    found = scanner.scan_job_boards([board("smartrecruiters")], set(), filters=ScanFilters(roles=["Nurse"]))
+    assert len(found["flagged"]) == 40 and len(downloads) == scanner.ScanDetails.EXTRA_SECONDS + 1
+
+
+def greenhouse_server(monkeypatch, jobs):
+    asked = []
+
+    def fetch(url):
+        path, _, query = url.partition("/boards/example/jobs")[2].partition("?")
+        asked.append(path or query or "list")
+        if path:
+            return jobs[int(path.strip("/"))]
+        return {"jobs": [job if query else {key: value for key, value in job.items() if key not in ("content", "departments")}
+                         for job in jobs]}
+
+    monkeypatch.setattr(scanner, "fetch_board", fetch)
+    return asked
+
+
+def greenhouse_job(number, title, place="Sydney, Australia", ad="New graduates welcome", **details):
+    return {"id": number, "title": title, "location": {"name": place}, "absolute_url": f"https://example.org/{number}",
+            "content": ad, "departments": [], **details}
+
+
+def test_a_large_board_is_read_without_the_ads_that_do_not_fit(monkeypatch):
+    jobs = [greenhouse_job(number, "Account Executive", "London, UK") for number in range(200)]
+    jobs[7] = greenhouse_job(7, "Civil Engineer", application_deadline="2999-01-31T23:59:00-05:00")
+    jobs[8] = greenhouse_job(8, "Graduate Program 2027", ad="Rotations in civil engineering. New graduates welcome.")
+    jobs[9] = greenhouse_job(9, "Graduate Program 2027", ad="Rotations in finance. New graduates welcome.")
+    asked = greenhouse_server(monkeypatch, jobs)
+
+    def scan(**filters):
+        asked.clear()
+        result = scanner.scan_job_boards([board("greenhouse")], set(), filters=ScanFilters(experience="entry_level", **filters))
+        return [(job["role"], job["location"], job["closes_date"], job["detail_loaded"]) for job in result["flagged"]], result["counts"]
+
+    found, counts = scan(roles=["Civil Engineer"], location="Sydney, Australia")
+    assert found == [("Civil Engineer", "Sydney, Australia", "2999-01-31", True),
+                     ("Graduate Program 2027", "Sydney, Australia", None, True)]
+    assert counts["postings"] == 200 and sorted(asked) == ["/7", "/8", "/9", "list"]
+    # When many of the jobs fit, one large answer is quicker than many small ones. So is a search for everything.
+    for number in range(20, 60):
+        jobs[number] = greenhouse_job(number, "Civil Engineer")
+    assert len(scan(roles=["Civil Engineer"], location="Sydney, Australia")[0]) == 42 and asked == ["list", "content=true"]
+    assert len(scan(roles=["Civil Engineer"])[0]) == 42 and asked == ["content=true"]
 
 
 def test_one_unusual_ad_does_not_stop_the_scan(monkeypatch):

@@ -13,6 +13,9 @@ from app.config import DB_PATH, STARTER_COMPANIES_PATH
 from app.schemas import AllSettings, LlmConfig, ScanFilters, ScheduleConfig, SearchProfile
 from app.seed_data import default_llm_config, default_schedule_config, default_search_profile
 
+# Raise this when starter employers are added, and give the new ones this version.
+BOARD_CATALOG = 3
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -241,7 +244,7 @@ def init_db(db_path: Path | None = None, seed_companies: bool = True) -> None:
             count = conn.execute("SELECT COUNT(*) AS c FROM companies").fetchone()["c"]
             seeded_flag = conn.execute("SELECT 1 FROM settings WHERE key = '_companies_seeded'").fetchone()
             version = load_setting(conn, "_board_catalog").get("version", 1 if count or seeded_flag else 0)
-            if version < 2:
+            if version < BOARD_CATALOG:
                 companies = json.loads(STARTER_COMPANIES_PATH.read_text(encoding="utf-8"))
                 conn.executemany(
                     """
@@ -257,7 +260,7 @@ def init_db(db_path: Path | None = None, seed_companies: bool = True) -> None:
                     "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('_companies_seeded', 'true', ?)",
                     (now,),
                 )
-                save_setting(conn, "_board_catalog", {"version": 2})
+                save_setting(conn, "_board_catalog", {"version": BOARD_CATALOG})
 
         if not load_setting(conn, "_employer_preferences_migrated"):
             conn.execute(

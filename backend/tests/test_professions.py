@@ -3,7 +3,7 @@ import pytest
 
 from app.schemas import ScanFilters
 from app.services import occupations
-from app.services.experience import years_required
+from app.services.experience import senior_title, years_required
 from app.services.job_titles import role_phrase
 from app.services.scanner import CompiledScanFilters
 
@@ -114,6 +114,40 @@ def test_experienced_searches_keep_managers_who_state_no_level():
 ])
 def test_length_of_a_job_is_not_experience(text, years):
     assert years_required(text) == years
+
+
+@pytest.mark.parametrize("text, years", [
+    ("5 years of experience in sales roles, including at least 2 years with business customers.", 5),
+    ("6+ years as an electrician, with 2+ years in mining and 1 year in a leading role.", 6),
+    ("A bachelor's degree and 2+ years of nursing experience, or 4+ years of experience without a degree.", 2),
+    ("4+ years of experience with a bachelor's degree. A master's degree and 2+ years of experience also counts.", 2),
+    ("2+ years of teaching experience. Preferred: 5+ years of experience in a school.", 2),
+    ("Our founder Clay spent 18 years at a large bank. She spent over nine years in health.", None),
+    ("You've spent 8+ years in internal communications.", 8),
+])
+def test_only_the_experience_an_applicant_needs_counts(text, years):
+    assert years_required(text) == years
+
+
+@pytest.mark.parametrize("title, senior", [
+    ("Staff Software Engineer", True), ("Staff+ Research Engineer", True), ("Staff Product Designer", True),
+    ("Staff Nurse", False), ("Staff Accountant", False), ("Staff Development Coordinator", False),
+    ("Member of Technical Staff, Software Engineer", False), ("Technical Staff Engineer", False),
+])
+def test_staff_is_only_a_senior_level_in_technology(title, senior):
+    assert senior_title(title) == senior
+
+
+@pytest.mark.parametrize("title, senior", [
+    ("Clinical Nurse - Mental Health", True), ("Clinical Nurse Consultant, Safety & Quality Officer", True),
+    ("Clinical Midwife (Talent Pool)", True), ("Nurse Educator", True), ("Nurse Practitioner", True), ("Staff Specialist", True),
+    ("Leading Vocational Teacher", True), ("Registered Nurse - Clinical Trials", False), ("Enrolled Nurse", False),
+    # These are open to a registered nurse or to another profession as well.
+    ("Registered Nurse/Clinical Nurse - Ward B", False), ("Clinical Nurse or Social Worker", False),
+    ("Teacher - Leading Independent School", False), ("Staff Training Specialist", False),
+])
+def test_grades_above_a_registered_nurse_are_senior(title, senior):
+    assert senior_title(title) == senior
 
 
 def test_suggestions_start_with_common_names():

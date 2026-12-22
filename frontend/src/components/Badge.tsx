@@ -8,7 +8,7 @@ export function formatShortDate(iso: string | null | undefined): string {
 }
 
 const ATS_NAMES: Partial<Record<AtsType, string>> = {
-  smartrecruiters: "SmartRecruiters", amazon: "Amazon Jobs", atlassian: "Atlassian Careers", virgin: "Virgin Australia Careers",
+  smartrecruiters: "SmartRecruiters", pageup: "PageUp", amazon: "Amazon Jobs", atlassian: "Atlassian Careers", virgin: "Virgin Australia Careers",
 };
 
 export function AtsBadge({ ats }: { ats: AtsType }) {

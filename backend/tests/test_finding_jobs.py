@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from app import database as db
+from app.job_locations import read_places, suggest_locations, with_country
 from app.schemas import ScanFilters, ScanTriggerRequest
 from app.services import australian_boards, discovery, employer_boards as boards, scanner, scheduler
 from app.services.board_http import DisallowedHostError, IncompleteResults, _check_destination, ad_text, search_in_rounds
@@ -66,6 +67,10 @@ def test_workday_ads_name_their_board():
     ("https://usyd.wd105.myworkdayjobs.com/en-AU/USYD_Careers?q=nurse", ("workday", "usyd.wd105/USYD_Careers")),
     (AD, ("workday", "usyd.wd105/USYD_Careers")),
     ("https://kiongroup.wd3.myworkdayjobs.com/KIONGroup", ("workday", "kiongroup")),
+    ("https://careers.pageuppeople.com/1106/cw/en/listing/", ("pageup", "1106/cw")),
+    ("careers.pageuppeople.com/mob/533/CAW/en/job/123/tutor?lApplicationSubSourceID=", ("pageup", "533/caw")),
+    # These boards are for the staff of an employer and for testing.
+    ("https://careers.pageuppeople.com/533/ci/en/listing/", None), ("https://careers.pageuppeople.com/533/cwuat/en/listing/", None),
     # Without the name of a career site there is no board to read.
     ("https://usyd.wd105.myworkdayjobs.com/en-AU", None), ("https://jobs.lever.co/", None),
     ("https://boards.greenhouse.io/embed/job_board", None),
@@ -87,10 +92,12 @@ def test_an_employer_can_be_added_by_its_careers_page(tmp_path, monkeypatch):
     board = next(board for board in client.get("/api/companies").json() if board["name"] == "Example University")
     assert (board["ats"], board["token"], board["enabled"], board["targeted"]) == ("workday", "usyd.wd105/USYD_Careers", True, True)
     assert add("Another University", "https://usyd.wd105.myworkdayjobs.com/USYD_Careers").status_code == 409
+    assert add("Example Council", "https://careers.pageuppeople.com/2000/cw/en/listing/").status_code == 204
+    assert ("pageup", "2000/cw") in {(board["ats"], board["token"]) for board in client.get("/api/companies").json()}
 
     unsupported = add("Example Hospital", "https://hospital.example.org/careers")
     assert unsupported.status_code == 422 and "Greenhouse" in unsupported.json()["detail"]
-    assert [saved["name"] for saved in client.get(prefs).json()] == ["Example University"]
+    assert [saved["name"] for saved in client.get(prefs).json()] == ["Example Council", "Example University"]
 
     def unreachable(_):
         raise httpx.ConnectError("[Errno 111] Connection refused")
@@ -219,7 +226,7 @@ def test_deeper_pages_share_the_requests_with_the_other_queries():
     def search(query):
         asked.append(query)
         term, page = query
-        return [{"id": f"{term}{page}"}], (term, page + 1) if term == "nurse" else None
+        return [{"id": f"{term}{page}"}], [(term, page + 1)] if term == "nurse" else []
 
     jobs = search_in_rounds(search, [("nurse", 1), *((f"other{n}", 1) for n in range(12))], 10)
     assert len(jobs) == len(asked) == 10
@@ -231,7 +238,7 @@ def test_a_failure_keeps_the_jobs_found_before_it(monkeypatch):
     def search(query):
         if query == 2:
             raise httpx.ReadTimeout("No answer")
-        return [{**posting(str(query)), "desc": "Care for patients"}], query + 1
+        return [{**posting(str(query)), "desc": "Care for patients"}], [query + 1]
 
     with pytest.raises(IncompleteResults) as failure:
         search_in_rounds(search, [1], 10)
@@ -247,17 +254,128 @@ def test_a_failure_keeps_the_jobs_found_before_it(monkeypatch):
     assert not result["live_boards"]
 
 
-def test_smart_jobs_keeps_the_terms_that_worked(monkeypatch):
+# ------------------------------------------------------------------ Queensland Smart Jobs
+def smart_jobs_portal(monkeypatch, total, fails=()):
+    """Answer like the portal, with 20 ads per page, and return what each request asked for."""
+    asked = []
+
     def page(url, **_):
-        if "teacher" in url.lower():
+        asked.append(dict(httpx.URL(url).params))
+        first = int(asked[-1].get("in_pg", 0))
+        if first in fails:
             raise httpx.ReadTimeout("No answer")
-        return "page"
+        ads = [f"""<h3><a href="/jobs/QLD-{number}"><span class="result-title"><strong>Teacher</strong>, Education</span></a></h3>
+            <strong class="locality">Cairns region</strong>""" for number in range(first, min(first + 20, total))]
+        return "".join([f'<INPUT TYPE="hidden" NAME="in_totalrows" VALUE="{total}">', *ads]) if ads else "No jobs match"
 
     monkeypatch.setattr(australian_boards, "fetch_board", page)
-    monkeypatch.setattr(australian_boards, "qld_page", lambda _: [posting(title="Registered Nurse")])
+    return asked
+
+
+def smart_jobs(**search):
+    feed, = (feed for feed in discovery.sources(ScanFilters(**search), None) if feed["token"] == "qld")
+    return feed
+
+
+@pytest.mark.parametrize("total", [0, 1, 20, 21, 141])
+def test_every_ad_on_smart_jobs_is_read(monkeypatch, total):
+    asked = smart_jobs_portal(monkeypatch, total)
+    jobs = smart_jobs(roles=["Teacher"])["fetch"]()
+    assert {job["id"] for job in jobs} == {f"QLD-{number}" for number in range(total)}
+    assert len(asked) == max(1, -(-total // 20))
+
+
+def test_smart_jobs_keeps_the_ads_that_were_read_before_a_failure(monkeypatch):
+    smart_jobs_portal(monkeypatch, 45, fails=[40])
     with pytest.raises(IncompleteResults) as failure:
-        australian_boards.smart_jobs(["nurse", "teacher"])
-    assert [job["title"] for job in failure.value.jobs] == ["Registered Nurse"]
+        smart_jobs()["fetch"]()
+    assert len(failure.value.jobs) == 40
+    # Without the number of ads, it would look as if there were only 20.
+    monkeypatch.setattr(australian_boards, "qld_page", lambda _: [posting()])
+    monkeypatch.setattr(australian_boards, "fetch_board", lambda *_, **__: "<h1>Job search</h1>")
+    with pytest.raises(ValueError):
+        smart_jobs()["fetch"]()
+
+
+@pytest.mark.parametrize("location, regions", [
+    ("Toowoomba, Australia", '"Darling Downs - Maranoa" "Flexible" "Toowoomba region"'),
+    ("Sydney, Australia; Gold Coast, Australia", '"Flexible" "Gold Coast"'),
+    ("Queensland, Australia", None), ("Australia", None), ("", None),
+])
+def test_smart_jobs_is_only_read_in_the_wanted_regions(monkeypatch, location, regions):
+    asked = smart_jobs_portal(monkeypatch, 30)
+    assert len(smart_jobs(location=location)["fetch"]()) == 30
+    assert [search.get("in_location") for search in asked] == [regions, regions]
+
+
+def test_smart_jobs_is_not_read_for_jobs_in_other_states(monkeypatch):
+    monkeypatch.setattr(australian_boards, "fetch_board", lambda *_, **__: pytest.fail("Its jobs are all in Queensland"))
+    for location in ("Sydney, Australia", "Melbourne, Australia; Western Australia", "Remote, Australia"):
+        assert smart_jobs(location=location)["fetch"]() == []
+
+
+def test_the_smart_jobs_list_is_used_again_for_another_role(database, monkeypatch):
+    asked = smart_jobs_portal(monkeypatch, 5)
+
+    def scan(**search):
+        cache = DetailCache()
+        jobs = scanner.read_listing(smart_jobs(**search), cache)
+        cache.save()
+        return len(jobs), len(asked)
+
+    assert scan(roles=["Teacher"], location="Cairns, Australia") == (5, 1)
+    assert scan(roles=["Nurse"], location="Cairns, Australia") == (5, 1)
+    assert scan(roles=["Nurse"], location="Brisbane, Australia") == (5, 2)
+
+
+# ------------------------------------------------------------------ PageUp employers
+@pytest.mark.parametrize("board, card, title, place, dates, summary", [
+    ("1106/cw", """{link}Registered Nurse</a></td><td><span class="location">Wagga Wagga</span></td><td><span class="close-date">
+     <time datetime="2030-01-21T12:55:00Z">21 Jan 2030</time></span></td></tr><tr class="summary"><td colspan="3">Join us</td></tr>""",
+     "Registered Nurse", "Wagga Wagga, Australia", (None, "2030-01-21"), "Join us"),
+    ("621/cw", """{link}Driver</a></td><td><span class="location">Malaga WA Australia</span></td>
+     <td><span class="open-date"><time datetime="2029-12-21T13:00:00Z">22 Dec 2029</time></span></td><td><span class="close-date">
+     <time datetime="2030-02-01T12:55:00Z">1 Feb 2030</time></span></td>""",
+     "Driver", "Malaga, Australia", ("2029-12-22", "2030-02-01"), ""),
+    ("621/cw", """{link}Driver</a> <span class="open-date"><time datetime="2029-12-21T13:00:00Z">22 Dec 2029</time></span>""",
+     "Driver", "Australia", ("2029-12-22", None), ""),
+    ("741/cw", """{link}<h2 class="job-title">Shotfirer</h2><span class="location">Pilbara</span>
+     <div class="job-summary">Drill and blast</div></a>""", "Shotfirer", "Pilbara, Australia", (None, None), "Drill and blast"),
+    ("739/hn", "{link}Clerk</a></td>\n<td>Osborne Park Complex</td>\n<td>Casual</td>",
+     "Clerk", "Osborne Park, Australia", (None, None), ""),
+    # An employer that only works in one state can leave the place out.
+    ("832/cw", "{link}Teacher</a></td><td></td>", "Teacher", "Australian Capital Territory", (None, None), ""),
+])
+def test_every_layout_of_a_pageup_page_is_read(board, card, title, place, dates, summary):
+    card = card.format(link=f'<a class="job-link" href="/{board}/en/job/123/role">')
+    page = f'<tbody id="search-results-content"><tr><td>{card}</tbody><tbody id="recent-jobs-content"><tr><td>{card}</tbody>'
+    job, = australian_boards.pageup_page(page, board)
+    assert (job["id"], job["title"], job["location"], job["desc"]) == ("123", title, place, summary)
+    assert (job["posted"], job["closes"]) == dates
+
+
+def test_a_pageup_list_is_only_empty_when_the_employer_has_no_vacancies(monkeypatch):
+    empty = '<div id="search-results" style="display:none"></div><p>There are no jobs available.</p>'
+    monkeypatch.setattr(australian_boards, "fetch_board", lambda *_, **__: empty)
+    assert australian_boards.pageup("1106/cw") == []
+    # A page that is written differently must not close every job that was found on it before.
+    with pytest.raises(ValueError):
+        australian_boards.pageup_page(empty + '<a class="card" href="/1106/cw/en/job/123/nurse">Nurse</a>', "1106/cw")
+    monkeypatch.setattr(australian_boards, "fetch_board", lambda *_, **__: pytest.fail("An internal board was opened"))
+    for token in ("1106/ci", "1106/uat", "1106", "1106/cw/../ci"):
+        with pytest.raises(ValueError):
+            australian_boards.pageup(token)
+
+
+def test_a_directory_that_was_also_added_as_an_employer_lists_its_jobs_once(monkeypatch):
+    link = "https://careers.pageuppeople.com/532/caw/en/job/123/"
+    monkeypatch.setitem(scanner.FETCHERS, "pageup", lambda _: [posting(title="Registered Nurse", url=link + "registered-nurse")])
+    monkeypatch.setattr(scanner, "fetch_page_description", lambda _: "New graduates welcome")
+    directory = source([posting(company="SA Health", title="Registered Nurse", url=link + "nurse")], "sahealth", complete=True)
+    employer = {"id": 1, "name": "South Australian hospitals", "ats": "pageup", "token": "532/caw"}
+    found = scanner.scan_job_boards([directory, employer], set(), filters=ScanFilters(roles=["Nurse"]))
+    assert [(job["company"], job["source"]) for job in found["flagged"]] == [("South Australian hospitals", "PageUp")]
+    assert found["counts"]["duplicates"] == 1
 
 
 # ------------------------------------------------------------------ Adzuna
@@ -320,26 +438,30 @@ def test_adzuna_shares_its_requests_between_countries_and_widens_an_empty_search
     ("Sydney, Australia", ["Parramatta NSW", "North Sydney", "Macquarie Park, NSW, Australia", "Penrith NSW 2750", "Campbelltown, NSW"]),
     ("Melbourne, Australia", ["Werribee, Victoria", "Dandenong South", "Sydney or Melbourne", "Elgar Campus, VIC, Australia",
                               "Sydney, Australia (Remote)"]),
-    ("Brisbane, Australia", ["Ipswich, QLD", "Remote, Australia", "Queensland, Australia"]),
-    ("New South Wales, Australia", ["Sydney, NSW", "Remote, Australia", "Newcastle, NSW"]),
+    ("Brisbane, Australia", ["Ipswich, QLD", "Remote, Australia", "Queensland, Australia", "Australia", "ANZ Region"]),
+    ("New South Wales, Australia", ["Sydney, NSW", "Remote, Australia", "Newcastle, NSW", "Australia", "Virtual, Australia"]),
+    ("Hervey Bay, Australia", ["Wide Bay, Australia"]), ("Bundaberg, Australia", ["Wide Bay, Australia"]),
+    ("Whyalla, Australia", ["Eyre and Western, Australia"]), ("Port Hedland, Australia", ["Pilbara, Australia"]),
     ("Newcastle, Australia", ["Newcastle", "Newcastle, NSW"]), ("Hobart, Australia", ["Australia (Remote)"]),
     ("San Francisco, United States", ["Oakland, CA", "California", "Remote - California", "Remote (US)"]),
     ("New York City, United States", ["Brooklyn, NY"]), ("Canberra, Australia", ["Queanbeyan NSW"]),
     ("Gold Coast, Australia", ["Tweed Heads NSW"]), ("Wodonga, Australia", ["Albury"]), ("Western Australia", ["Perth, WA"]),
     ("New Zealand", ["Auckland", "Christchurch, Canterbury, New Zealand"]), ("Ireland", ["Dublin"]),
+    ("South Korea", ["Korea", "Seoul"]), ("Remote", ["Distributed", "Virtual"]),
 ])
 def test_ads_near_a_searched_place_match(search, places):
     assert [place for place in places if not matches_location(place, search, broad=True)] == []
 
 
 @pytest.mark.parametrize("search, places", [
-    ("Sydney, Australia", ["Newcastle, NSW", "Wollongong, NSW", "Central Coast, NSW", "Australia", "Queensland"]),
+    ("Sydney, Australia", ["Newcastle, NSW", "Wollongong, NSW", "Central Coast, NSW", "Queensland", "New Zealand", "Remote"]),
     ("Melbourne, Australia", ["Geelong, VIC", "Elgar Campus, Australia", "Remote, Sydney", "Melbourne FL"]),
-    ("Brisbane, Australia", ["Gold Coast", "Remote", "Remote - US"]), ("New South Wales, Australia", ["Melbourne, VIC", "Australia"]),
+    ("Brisbane, Australia", ["Gold Coast", "Remote", "Remote - US"]), ("New South Wales, Australia", ["Melbourne, VIC", "Queensland"]),
     ("Newcastle, Australia", ["Newcastle, UK", "Newcastle upon Tyne"]), ("Australia", ["APAC", "Perth, Scotland"]),
     ("London, United Kingdom", ["London, Ontario, Canada"]), ("San Francisco, United States", ["San Jose, CA"]),
     ("Ballarat, Australia", ["Elgar Campus, VIC, Australia"]), ("Western Australia", ["Seattle, WA"]),
     ("Queensland, Australia", ["Tweed Heads NSW"]), ("United Kingdom", ["Christchurch, Canterbury, New Zealand"]),
+    ("Adelaide, Australia", ["Eyre and Western, Australia", "Far North SA, Australia"]), ("Remote, Australia", ["Australia"]),
 ])
 def test_ads_elsewhere_do_not_match(search, places):
     assert [place for place in places if matches_location(place, search, broad=True)] == []
@@ -349,9 +471,25 @@ def test_ads_elsewhere_do_not_match(search, places):
     ("Brisbane Inner City, Sunshine Coast", "QLD", "Brisbane, Australia; Sunshine Coast, Australia"),
     ("Various", "QLD", "Queensland, Australia"), ("", "QLD", "Queensland, Australia"),
     ("Adelaide Metro Southern", "SA", "Adelaide, Australia"), ("Regional SA", "SA", "South Australia"),
-    ("South", "TAS", "Tasmania, Australia"), ("Clayton campus", "VIC", "Clayton, Australia"), ("Malaysia", "VIC", "Malaysia"),
+    ("Clayton campus", "VIC", "Clayton, Australia"), ("Malaysia", "VIC", "Malaysia"), ("Prato", "VIC", "Prato, Italy"),
+    ("Far North", "SA", "Far North SA, Australia"), ("Country SA - Location negotiable", "SA", "South Australia"),
+    ("Yorke and Mid North, Various", "SA", "Yorke and Mid North, Australia; South Australia"),
+    ("Darling Downs - Maranoa", "QLD", "Darling Downs, QLD, Australia; Maranoa, Australia"),
+    ("Port Arthur", "TAS", "Port Arthur, Australia"), ("Deloraine District Hospital", "TAS", "Deloraine, Australia"),
+    # A street, a floor or a building only matters when nothing says more about the place.
+    ("Lvl Grd, 12 Brisbane St", "TAS", "Tasmania, Australia"), ("RHH, Hobart", "TAS", "Hobart, Australia"),
+    ("1/22 Elizabeth St, Hobart", "TAS", "Hobart, Australia"), ("Cairns region, , ", "QLD", "Cairns, Australia"),
     ("Aus - Sydney, Aus - Melbourne", None, "Sydney, Australia; Melbourne, Australia"),
     ("NZ - Auckland", None, "Auckland, New Zealand"), ("Aus - NSW Regional", None, "New South Wales, Australia"),
+    ("Torquay, Victoria", "VIC", "Torquay, VIC, Australia"), ("Support Office - South Melbourne", None, "South Melbourne, Australia"),
+    ("QLD - other", None, "Queensland, Australia"), ("Australia wide", None, "Australia"),
+    ("Kent Street NSW Australia, Milton QLD Australia", None, "Milton, QLD, Australia"),
+    # The names of regions on the large Australian job sites
+    ("Sydney - North Shore & Northern Beaches", None, "Sydney, Australia; Northern Beaches, Australia"),
+    ("Melbourne - Bayside & South Eastern Suburbs", None, "Melbourne, Australia"),
+    ("Richmond & Hawkesbury", None, "Richmond, Australia; Hawkesbury, Australia"),
+    ("Townsville & Northern QLD", None, "Townsville, Australia; Northern Qld, Australia"),
+    ("Mandurah & Peel", None, "Mandurah, Australia; Peel, Australia"),
 ])
 def test_government_and_university_work_areas_are_read(text, state, places):
     assert australian_boards.au_locations(text, state) == places
@@ -364,6 +502,60 @@ def test_government_and_university_work_areas_are_read(text, state, places):
 ])
 def test_places_in_an_australian_directory_are_read(text, places):
     assert australian_boards.directory_locations(text) == places
+
+
+@pytest.mark.parametrize("location, country, label", [
+    ("Sydney", "AU", "Sydney, Australia"), ("Sydney, Australia", "Australia", "Sydney, Australia"), ("", "AU", "Australia"),
+    ("Remote (Canada)", "CA", "Remote (Canada)"), ("Sydney, Australia HQ", "AU", "Sydney, Australia HQ"),
+    ("Remote (Canada)", "US", "Remote (Canada), United States"), ("Hybrid", "", "Hybrid"),
+])
+def test_a_country_is_only_added_when_the_place_lacks_it(location, country, label):
+    assert with_country(location, country) == label
+
+
+@pytest.mark.parametrize("place, note, location", [
+    ("Hybrid", ["Sydney, Australia", "London, UK"], "Sydney, Australia; London, UK (Hybrid)"),
+    ("Hybrid", None, "Hybrid"), ("In-Office", "Head office", "In-Office"), ("Melbourne", "Sydney, Australia", "Melbourne"),
+])
+def test_greenhouse_ads_can_name_their_city_in_a_note(monkeypatch, place, note, location):
+    notes = [{"name": "Job Posting Location", "value": note}, {"name": "Team", "value": "Perth"}]
+    monkeypatch.setattr(scanner, "fetch_board", lambda _: {"jobs": [{"id": 1, "location": {"name": place}, "metadata": notes}]})
+    job, = scanner.fetch_greenhouse({"token": "example"})
+    assert job["location"] == location
+
+
+def test_a_workday_ad_for_several_cities_names_them(monkeypatch):
+    places = {"/job/a": "Sydney; Melbourne", "/job/b": "Perth; Darwin"}
+    monkeypatch.setitem(scanner.FETCHERS, "workday", lambda _: [
+        posting(path, title="Registered Nurse", location="Australia") for path in (*places, "/job/c")])
+
+    def detail(_, path):
+        if path not in places:
+            raise httpx.ReadTimeout("No answer")
+        return {"desc": "New graduates welcome", "location": places[path]}
+
+    monkeypatch.setattr(scanner, "workday_detail", detail)
+    employer = {"id": 1, "name": "Example", "ats": "workday", "token": "example"}
+    found = scanner.scan_job_boards([employer], set(), filters=ScanFilters(roles=["Nurse"], location="Sydney, Australia"))
+    # An ad that cannot be opened could still be in Sydney.
+    assert [job["location"] for job in found["flagged"]] == ["Sydney, Australia; Melbourne, Australia", "Australia"]
+
+
+def test_a_region_is_suggested_once_and_understood_in_an_ad():
+    assert [place for place in suggest_locations("wide b") if "Burnett" not in place] == ["Wide Bay, Australia"]
+    region, = read_places("Wide Bay, Australia")
+    assert (region.country, region.state, len(region.towns)) == ("AU", "QLD", 4)
+
+
+def test_tasmanian_ads_without_an_address_name_their_region():
+    card = """<div class="card"><a class="job-link" href="/759/cw/en/job/{0}/{1}">{1}</a>
+              <h3>Region:</h3> <div>{2}</div> <h3>Location:</h3> <div>{3}</div></div>"""
+    page = card.format(1, "Teacher", "North, South", "") + card.format(2, "Nurse", "Statewide", "")
+    page += card.format(3, "Cook", "South", "Port Arthur")
+    assert {job["title"]: job["location"] for job in australian_boards.pageup_page(page, "tasgov")} == {
+        "Teacher": "Northern Tasmania, Australia; Southern Tasmania, Australia",
+        "Nurse": "Tasmania, Australia", "Cook": "Port Arthur, Australia",
+    }
 
 
 # ------------------------------------------------------------------ Ads that leave out what experience they need

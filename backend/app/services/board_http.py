@@ -152,32 +152,32 @@ def fetch_board(url: str, timeout: float = READ_SECONDS, *, xml: bool = False, t
         time.sleep(1.2 * attempt)
 
 
-def in_parallel(task: Callable[[Item], Result], items: Sequence[Item], workers: int = 4) -> list[Result]:
+def in_parallel(task: Callable[[Item], Result], items: Sequence[Item], workers: int = 6) -> list[Result]:
     """Make a few requests to one site at the same time and return the results in order."""
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(items)))) as pool:
         return list(pool.map(task, items))
 
 
 def search_in_rounds(
-    search: Callable[[Query], tuple[list[dict[str, Any]], Query | None]], queries: Sequence[Query], requests: int,
+    search: Callable[[Query], tuple[list[dict[str, Any]], Sequence[Query]]], queries: Sequence[Query], requests: int,
 ) -> list[dict[str, Any]]:
     """Collect the results of several queries within a number of requests. The first queries matter most.
 
-    The search function returns the jobs on a page and the query for the next page, if there is one.
+    The search function returns the jobs on a page and the queries for the pages after it.
     First pages get up to 60% of the requests, so that a long list of queries leaves room for deeper pages.
     The first failure ends the search.
     """
     jobs: dict[str, dict[str, Any]] = {}
     failures: list[Exception] = []
 
-    def attempt(query: Query) -> tuple[list[dict[str, Any]], Query | None]:
+    def attempt(query: Query) -> tuple[list[dict[str, Any]], Sequence[Query]]:
         if failures:
-            return [], None
+            return [], []
         try:
             return search(query)
         except Exception as exc:  # noqa: BLE001
             failures.append(exc)
-            return [], None
+            return [], []
 
     batch, waiting = queries[:max(1, requests * 3 // 5)], list(queries[max(1, requests * 3 // 5):])
     while batch and not failures:
@@ -185,8 +185,7 @@ def search_in_rounds(
         deeper = []
         for found, following in in_parallel(attempt, batch):
             jobs.update((job["id"], job) for job in found)
-            if following is not None:
-                deeper.append(following)
+            deeper.extend(following)
         waiting = deeper + waiting
         batch = waiting[:max(0, requests)]
         waiting = waiting[len(batch):]

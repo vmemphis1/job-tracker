@@ -63,8 +63,10 @@ COUNTRY_ALIASES = {
     "uk": "GB", "u.k.": "GB", "great britain": "GB", "england": "GB",
     "scotland": "GB", "wales": "GB", "northern ireland": "GB",
     "netherlands": "NL", "holland": "NL", "czech republic": "CZ", "turkiye": "TR", "macau": "MO",
-    "viet nam": "VN", "republic of korea": "KR", "uae": "AE",
+    "viet nam": "VN", "republic of korea": "KR", "korea": "KR", "uae": "AE",
 }
+# Other codes only count in capitals. Lvl Grd is the ground level rather than somewhere in Grenada.
+ABBREVIATIONS = {"act", "nsw", "qld", "tas", "vic", "aus", "usa", "uae"}
 
 REGION_NAMES = {
     "AU": {
@@ -95,7 +97,7 @@ CITY_ALIASES = {
 # These cities are far better known than the Australian places with the same name.
 KNOWN_ABROAD = {"dallas", "edmonton", "miami", "toronto", "wellington"}
 
-REMOTE_WORDS = r"(?:remote|work(?:ing)? from home|wfh|home[- ]based|telecommut\w*|anywhere)"
+REMOTE_WORDS = r"(?:remote|virtual|distributed|work(?:ing)? from home|wfh|home[- ]based|telecommut\w*|anywhere)"
 REMOTE = re.compile(
     rf"^(?:100%\s*|fully\s+)?{REMOTE_WORDS}\b(?:[- ](?:first|friendly|only|ok|eligible|working|work|role|job|position))?"
     r"\s*(?:[-–—:,]\s*|(?:within|in|from)\b\s*)?", re.I,
@@ -106,17 +108,23 @@ NOT_A_PLACE = re.compile(
     r"(?:various|multiple|all|other|\d+)(?: (?:locations?|sites?|offices?))?|"
     r"not specified|unknown|to be (?:negotiated|confirmed|advised)|negotiable|tb[ac]|n/a|interstate|pipeline|"
     r"search by postal code|"
-    r"hq|headquarters|head office|main office|offices?|campus|cbd|city|regional|metro(?:politan)?|"
+    r"hq|headquarters|(?:(?:head|main|national|support) )?offices?|campus|cbd|city|regional|metro(?:politan)?|"
+    r"wide|surrounds|surrounding (?:areas?|suburbs?|districts?|regions?)|"
     r"amer|emea|apac|latam|anz|americas|europe|asia|asia pacific|north america|south america|latin america)", re.I,
 )
+ANZ = re.compile(rf"^({REMOTE_WORDS}\s*[-–—,]?\s*)?ANZ(?: region)?$", re.I)
 # Words around the name of a city, as in Greater Sydney or Perth CBD.
 AROUND_CITY = re.compile(
     r"^(?:greater|metro(?:politan)?|downtown|regional)\s+|"
-    r"\s+(?:cbd|city|metro(?:politan)?|region|area|campus|office|airport|surrounds|suburbs|inner|outer)$", re.I,
+    r"\s+(?:cbd|city|metro(?:politan)?|region|area|campus|complex|office|airport|surrounds|suburbs|inner|outer)$", re.I,
 )
-PART_OF = re.compile(r"(?:(?:north|south|east|west)(?:ern)?|central|upstate|rural|regional|greater|metro|mid|far|"
-                     r"various|multiple|all|other|locations?|in|[ -])+", re.I)
+PART_OF = re.compile(r"(?:(?:north|south|east|west)(?:ern)?|central|upstate|rural|regional|country|greater|metro|mid|far|"
+                     r"various|multiple|all|other|locations?|in|of|[ -])+", re.I)
 DIVIDER = re.compile(r"\s*,\s*|\s+[-–—]\s+|\s*[–—:]\s*")
+ADDRESS = re.compile(
+    r"\d|\b(?:street|st|road|rd|avenue|ave|drive|dr|lane|ln|parade|pde|highway|hwy|terrace|tce|court|ct|"
+    r"crescent|cres|boulevard|blvd|circuit|cct|esplanade|way|place|pl)\.?$", re.I,
+)
 
 
 def place_key(name: str) -> str:
@@ -212,6 +220,8 @@ def with_country(location: str, country: str | None) -> str:
     if not code or country_code(location.rsplit(",", 1)[-1]) == code:
         return location
     name = country_name(code)
+    if name in location and {place.country for place in read_places(location)} == {code}:
+        return location  # As in Remote (Canada).
     return f"{location}, {name}" if location else name
 
 
@@ -249,7 +259,7 @@ def is_named(label: str) -> bool:
 
 def is_area(label: str) -> bool:
     """Whether text next to a town is a state or country. Short words such as in or me only count in capitals."""
-    return bool(areas_named(label)) and (len(label) > 2 or label.isupper())
+    return bool(areas_named(label)) and (len(label) > 3 or label.isupper() or label.casefold() in ABBREVIATIONS)
 
 
 def separate(text: str) -> list[str]:
@@ -291,12 +301,17 @@ def city_within(text: str, areas: list[Area]) -> tuple[str, list[Town]]:
     if towns := matching(shorter):
         return shorter, towns
     words = re.findall(r"[^\W_]+", text)
+    # Workplaces in smaller Australian towns often start or end with the name, as in Deloraine District Hospital.
+    # That is only clear enough when the state is known.
+    workplace = bool(areas) and all(country == "AU" and state for country, state in areas) and not ADDRESS.search(text)
     for length in range(min(4, len(words)), 0, -1):
         for start in range(len(words) - length + 1):
             name = " ".join(words[start:start + length])
             towns = matching(name)
+            at_an_end = start == 0 or start + length == len(words)
+            smallest = 0 if workplace and at_an_end else 50_000 if areas else 300_000
             # Names in other languages are too often ordinary words to look for here.
-            if any(town.population >= (50_000 if areas else 300_000)
+            if any(town.population >= smallest
                    and (town_key(town.name) == town_key(name) or name.casefold() in CITY_ALIASES) for town in towns):
                 return name, towns
     return text, []
@@ -341,8 +356,10 @@ def resolve(label: str | None, towns: list[Town], areas: list[list[Area]], home:
     if home and areas:
         known = narrower(known, [(home[0], None)]) or known
     elif home and (home[1] or town_key(label or "") not in KNOWN_ABROAD):
-        near_home = (area for area in (home, (home[0], None)) if not towns or any(fits(town, area) for town in towns))
-        known = [area for area in [next(near_home, None)] if area]
+        near_home = [area for area in (home, (home[0], None)) if not towns or any(fits(town, area) for town in towns)]
+        if home[1] and home not in near_home and max(town.population for town in towns) < 100_000:
+            near_home = [home]  # A place in this state that is too small to be listed, rather than its namesake elsewhere.
+        known = near_home[:1]
     # A code can be a state and a country. CA is California in Richmond, CA and Canada in Toronto, CA.
     in_state = [area for area in known if area[1]]
     for options in (in_state, known):
@@ -447,7 +464,7 @@ def read_segment(segment: str, home: Area | None = None) -> Iterator[Place]:
                 continue
             yield from close()
         elif not named and not options:
-            near = areas[-1] if areas else areas_named(next_name) or ([(home[0], None)] if home else [])
+            near = areas[-1] if areas else areas_named(next_name) or ([home] if home else [])
             name, named = city_within(name, near)
             if areas and not named:
                 continue
@@ -476,7 +493,8 @@ def segments(location: str) -> list[str]:
     location = re.sub(r"\bD\.C\.", "DC", location, flags=re.I)
     location = re.sub(r"\(\s*also\s+([^()]*)\)", r"; \1", location, flags=re.I)
     location = re.sub(r"\bhybrid[- ]remote\b|\bn/a\b|\s\+\s?\d+\b(?: more)?", " ", location, flags=re.I)
-    return [part.strip() for part in re.split(r"[;|/\n•]", location) if part.strip()]
+    parts = (part.strip() for part in re.split(r"[;|/\n•]", location))
+    return [ANZ.sub(r"\1Australia and New Zealand", part) for part in parts if part]
 
 
 def open_brackets(segment: str) -> str:
@@ -558,7 +576,9 @@ def suggest_locations(query: str) -> list[str]:
                 continue
             place = Place(town.country, town.state, town.name, towns=(town,))
             for label in (describe(place), f"{town.name}, {state}, {country}"):
-                if [set(found.towns) for found in read_places(label)] == [{town}]:
+                found = read_places(label)
+                # A region is listed at each of its main towns.
+                if len(found) == 1 and town in found[0].towns and {other[:3] for other in found[0].towns} == {town[:3]}:
                     suggestions.append(label)
                     break
             if len(set(suggestions)) >= 12:

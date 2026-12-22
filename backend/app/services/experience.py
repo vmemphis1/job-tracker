@@ -25,6 +25,10 @@ DURATION = re.compile(
     r"^\s*(?:[\w-]+\s+){0,3}?(?:apprenticeship|traineeship|cadetship|program(?:me)?|contract|placement|rotation|agreement|"
     r"tenure|appointment)s?\b(?!\s+(?:manag|administ|deliver|coordinat|negotiat|experience|law))"
 )
+# "Clay spent 18 years at Google" introduces someone, but "you have spent 5 years in sales" asks for it.
+OTHER_YEARS = re.compile(r"(?:\b(?:last|past|within|over the|during the|more than a)|(?<!ve )\bspent(?: over| nearly| almost)?)\s*$")
+# After a larger number, a smaller one is part of it, as in 5 years in sales, including 2 in retail.
+ALTERNATIVE = re.compile(r"\bor\b|\bmaster|\bph\.?d|\bm\.?s\b|\bdegree|\bprefer|\bbonus|\bnice to have")
 MONTHS = re.compile(r"\b(\d{1,2})\s*\+?\s*months?\b[’']?\s*(?:of\s+)?(?:(?!contract|fixed|term)[\w/&-]+\s+){0,3}?experience\b")
 
 GRADUATE_TITLE = re.compile(
@@ -80,10 +84,16 @@ PAID_INTERNSHIP = re.compile(
     r"provisional(?:ly registered)? psychologist)\b", re.I,
 )
 SENIOR_TITLE = re.compile(
-    r"\b(?:senior|snr|sr\.?|staff (?:engineer|scientist|developer|designer)|principal|lead(?! gen)|leader|leading hand|"
+    # A staff engineer is senior, unlike a staff nurse, a staff accountant or a member of technical staff.
+    r"\b(?:senior|snr|sr\.?|(?<!technical )staff ?\+? (?:\w[\w&/+-]* ){0,4}?(?:engineer|developer|scientist|designer|"
+    r"architect|researcher)|staff specialist|principal|lead(?! gen)|leader|leading (?:hand|(?:\w+ )?teacher)|"
     r"director|head (?:of|chef|teacher|coach|baker|gardener|receptionist|barista|bartender|waiter)|executive chef|"
-    r"sous chef|chief|mid[- ]level|experienced|managers?|supervisor|superintendent|fore(?:man|person)|in charge|"
-    r"specialist nurse|nurse practitioner)\b", re.I,
+    r"sous chef|chief|mid[- ]level|experienced|managers?|supervisor|superintendent|fore(?:man|person)|in charge)\b", re.I,
+)
+# The grades above a registered nurse in Australia, unless an ad is also open to others.
+SENIOR_NURSE = re.compile(
+    r"^(?!.*\b(?:(?:registered|enrolled) (?:nurse|midwife)|or)\b).*\b(?:(?:clinical|specialist) (?:nurse|midwife)|"
+    r"(?:nurse|midwife) (?:practitioner|consultant|specialist|educator|navigator))\b", re.I,
 )
 # These look after cases, clients or properties rather than people, so the title alone does not show seniority.
 ORDINARY_MANAGER = re.compile(
@@ -109,13 +119,14 @@ def years_required(desc: str | None) -> int | None:
     if not any(word in text for word in ("year", "yr", "month")):
         return None
     best: int | None = None
+    previous, previous_end = 0, 0
     text = NUMBER.sub(lambda match: str(NUMBERS.index(match.group())), text)
     for m in YEARS.finditer(text):
         tail = text[m.end(): m.end() + 60]
         if re.match(r"^\s*ago\b", tail) or DURATION.match(tail):
             continue
         before = text[max(0, m.start() - 50):m.start()]
-        if re.search(r"\b(?:last|past|within|over the|during the|more than a)\s*$", before):
+        if OTHER_YEARS.search(before):
             continue
         if _optional(before, tail):
             continue
@@ -124,7 +135,12 @@ def years_required(desc: str | None) -> int | None:
         if not YEARS_AFTER.match(tail) and not re.search(r"experience.{0,16}$", before):
             continue
         n = int(m.group(1))
-        if 0 <= n <= 20:
+        if n > 20:
+            continue
+        part = n < previous and m.start() - previous_end <= 150 and not ALTERNATIVE.search(text, previous_end, m.start())
+        previous_end = m.end()
+        if not part:
+            previous = n
             best = n if best is None else min(best, n)
     if best is None:
         months = [int(m.group(1)) // 12 for m in MONTHS.finditer(text)
@@ -141,7 +157,7 @@ def _optional(before: str, after: str) -> bool:
 
 
 def senior_title(title: str) -> bool:
-    return bool(SENIOR_TITLE.search(ORDINARY_MANAGER.sub(" ", title)))
+    return bool(SENIOR_TITLE.search(ORDINARY_MANAGER.sub(" ", title)) or SENIOR_NURSE.search(title))
 
 
 def asks_for_experience(description: str) -> bool:

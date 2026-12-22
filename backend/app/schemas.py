@@ -222,7 +222,7 @@ class CompanyUpdate(BaseModel):
 
 
 class CompanyOut(CompanyBase):
-    ats: AtsType | Literal["amazon", "atlassian", "virgin", "workday"]
+    ats: AtsType | Literal["amazon", "atlassian", "virgin", "workday", "pageup"]
     targeted: bool = False
     id: int
     last_scanned_at: str | None = None

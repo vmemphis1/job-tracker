@@ -1,7 +1,7 @@
 export type Priority = "A" | "B" | "C";
 export type JobBucket = "tracked" | "new_find" | "archived";
 export type AtsType =
-  | "greenhouse" | "lever" | "ashby" | "smartrecruiters" | "personio" | "workday" | "amazon" | "atlassian" | "virgin";
+  | "greenhouse" | "lever" | "ashby" | "smartrecruiters" | "personio" | "workday" | "pageup" | "amazon" | "atlassian" | "virgin";
 
 export const ACTIVE_APPLICATION_STATUSES = [
   "Shortlisted",

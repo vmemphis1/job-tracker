@@ -1,19 +1,23 @@
 from __future__ import annotations
 
 import concurrent.futures as cf
+import math
 import re
 import threading
+import time
 import urllib.parse
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any
 
 import httpx
 
 from app.database import employer_key, local_today_iso
-from app.job_locations import parse_job_locations, with_country
+from app.job_locations import parse_job_locations, read_places, with_country
 from app.schemas import ScanFilters
+from app.services.australian_boards import PAGEUP, name_places, pageup, pageup_reference
 from app.services.board_http import (
     DisallowedHostError, IncompleteResults, _check_destination, ad_text, fetch_board, in_parallel, strip_html,
 )
@@ -81,16 +85,28 @@ def fetch_lever_api(path: str) -> Any:
     return fetch_from_region("api.lever.co", "api.eu.lever.co", path)
 
 
+def greenhouse_location(job: dict[str, Any]) -> str:
+    """Some employers write how people work instead, such as Hybrid, and name the city in a field of their own."""
+    location = (job.get("location") or {}).get("name") or ""
+    fields = [field.get("value") for field in job.get("metadata") or [] if "location" in (field.get("name") or "").lower()]
+    if not fields or any(place.country or place.city for place in read_places(location)):
+        return location
+    values = [value for field in fields for value in (field if isinstance(field, list) else [field])]
+    places = "; ".join(value for value in values if isinstance(value, str) and read_places(value))
+    return f"{places} ({location.replace('; ', ' or ')})" if places and location else places or location
+
+
 def fetch_greenhouse(company: dict[str, Any]) -> list[dict[str, Any]]:
-    data = fetch_greenhouse_api(f"/v1/boards/{seg(company['token'])}/jobs?content=true")
+    content = "" if company.get("without_ads") else "?content=true"
+    data = fetch_greenhouse_api(f"/v1/boards/{seg(company['token'])}/jobs{content}")
     out = []
     for j in data["jobs"]:
         out.append({
             "id": str(j["id"]),
             "title": (j.get("title") or "").strip(),
-            "location": (j.get("location") or {}).get("name", "") or "",
+            "location": greenhouse_location(j),
             "url": j.get("absolute_url") or "",
-            "closes": iso_date(j.get("close_date") or j.get("closes_at")),
+            "closes": iso_date(j.get("application_deadline")),
             "posted": iso_date(j.get("first_published") or j.get("updated_at")),
             "team": " ".join(d.get("name") or "" for d in j.get("departments") or []),
             "comp": "",
@@ -209,11 +225,16 @@ def fetch_personio(company: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def fetch_pageup(company: dict[str, Any]) -> list[dict[str, Any]]:
+    return pageup(company["token"])
+
+
 FETCHERS = {
     "amazon": fetch_amazon,
     "atlassian": fetch_atlassian,
     "virgin": fetch_virgin,
     "workday": fetch_workday,
+    "pageup": fetch_pageup,
     "personio": fetch_personio,
     "greenhouse": fetch_greenhouse,
     "lever": fetch_lever,
@@ -226,6 +247,7 @@ ATS_LABELS = {
     "atlassian": "Atlassian Careers",
     "virgin": "Virgin Australia Careers",
     "workday": "Workday",
+    "pageup": "PageUp",
     "personio": "Personio",
     "greenhouse": "Greenhouse",
     "lever": "Lever",
@@ -306,7 +328,12 @@ class CompiledScanFilters:
         return self._places[location]
 
     def matches_posting(self, job: dict[str, Any]) -> bool:
-        return self.matches_role(job) and self.matches_place(job.get("location", ""))
+        return self.matches_place(job.get("location", "")) and self.matches_role(job)
+
+    @property
+    def narrow(self) -> bool:
+        """Whether the search only fits a small part of what an employer advertises."""
+        return bool(self.locations and (self.filters.roles or self.title_terms))
 
     @staticmethod
     def experience_label(item: dict[str, Any]) -> str:
@@ -435,6 +462,8 @@ class PostingIndex:
         if reference := workday_reference(row["link"]):
             # An employer can list one job on several of its Workday sites.
             return reference[0].partition(".")[0], reference[1]
+        if reference := pageup_reference(row["link"]):
+            return reference
         return employer_key(row["company"]), ApplicationIndex.link(row["link"])
 
     def add(self, row):
@@ -475,22 +504,40 @@ def employer_board(link: str, location: str) -> tuple[str, str, str] | None:
     return None
 
 
-# Workday answers slowly and limits its visitors. Its job lists are used again for a short while, which covers
-# trying out different searches, and only a few of its employers are added at a time.
-WORKDAY_LISTS = timedelta(hours=2)
+# Some job lists are slow to read. They are used again for a short while, which covers trying out different searches.
+SLOW_LISTS = timedelta(hours=2)
+# Workday limits its visitors, so only a few of its employers are added at a time.
 NEW_WORKDAY_BOARDS = 5
 
 
-def read_listing(board: dict[str, Any], cache: DetailCache | None = None) -> list[dict[str, Any]]:
-    """Every job on an employer's own board."""
-    request = "listing", board["ats"], board["token"]
-    keep = cache is not None and board["ats"] == "workday"
-    if keep and (saved := cache.get(request, WORKDAY_LISTS)):
+def read_listing(
+    board: dict[str, Any], cache: DetailCache | None = None, wanted: Callable[[dict], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Every job on a board or in a directory. With a test for the jobs that are wanted, their ads can be left out."""
+    if board["ats"] == "greenhouse" and wanted:
+        # With all its ads, a board is 12 times larger. Asking for single ads instead only pays off for a few of many.
+        jobs = FETCHERS["greenhouse"](board | {"without_ads": True})
+        if sum(map(wanted, jobs)) <= min(25, len(jobs) // 40):
+            return jobs
+    kept_as = board["token"] if board["ats"] == "workday" else board.get("kept_as")
+    request = "listing", board["ats"], kept_as
+    if cache and kept_as and (saved := cache.get(request, SLOW_LISTS)):
         return saved["jobs"]
-    jobs = FETCHERS[board["ats"]](board)
-    if keep:
+    jobs = board["fetch"]() if board["ats"] == "feed" else FETCHERS[board["ats"]](board)
+    if cache and kept_as:
         cache.add(request, {"jobs": jobs})
     return jobs
+
+
+# How many things to ask a site for at the same time, the same as a browser. Workday only allows one.
+AT_ONCE = 6
+
+
+def board_site(company: dict[str, Any]) -> tuple[tuple[str, str], int]:
+    """The site that a job list comes from, and how many of its lists to read at once. PageUp keeps many employers on one."""
+    if company["ats"] == "pageup" or (company["ats"] == "feed" and company["token"] in PAGEUP):
+        return ("pageup", ""), AT_ONCE
+    return (company["ats"], company["token"]), 1
 
 
 def temporary(exc: Exception) -> bool:
@@ -500,7 +547,9 @@ def temporary(exc: Exception) -> bool:
     return isinstance(exc, (httpx.TransportError, SiteBusy))
 
 
-def verified_boards(postings, registered, limit=15, cache: DetailCache | None = None) -> list[tuple[dict, list[dict]]]:
+def verified_boards(
+    postings, registered, limit=15, cache: DetailCache | None = None, wanted: Callable[[dict], bool] | None = None,
+) -> list[tuple[dict, list[dict]]]:
     """Find the employers' own boards behind directory ads. Learn one only if it really lists the job that led to it."""
     registered = {(ats, token.casefold()) for ats, token in registered}
     candidates: dict[tuple, dict[str, Any]] = {}
@@ -529,7 +578,7 @@ def verified_boards(postings, registered, limit=15, cache: DetailCache | None = 
     def verify(found: dict[str, Any]) -> tuple[dict, list[dict]] | None:
         board = found["board"]
         try:
-            jobs = read_listing(board, cache)
+            jobs = read_listing(board, cache, wanted)
         except Exception as exc:  # noqa: BLE001
             if temporary(exc):
                 return None
@@ -564,40 +613,41 @@ def detail_request(ats: str, token: str, job: dict, reference) -> tuple | None:
     return None
 
 
-SITE_LIMITS = {"workday": 1, "page": 4}
-
-
 def request_site(request: tuple | None) -> tuple[tuple[str, str], int]:
     """The site that a detail request goes to, and how many of them it should receive at once."""
     if not request:
         return ("", ""), 2
     ats, token, _ = request
-    return (ats, token if ats in ("workday", "page") else ""), SITE_LIMITS.get(ats, 6)
+    return (ats, token if ats in ("workday", "page") else ""), 1 if ats == "workday" else AT_ONCE
 
 
 class ScanDetails:
     """Share a request between duplicate advertisements and stop asking a site that has had enough."""
 
-    # How many ads to download when the search does not depend on them, in total and from the slowest sites.
+    # How many ads to download when the search does not depend on them, and for how long after the last job list.
     EXTRA_ADS = 400
-    EXTRA_ADS_IN_TURN = 40
+    EXTRA_SECONDS = 5
 
     def __init__(self, cache: DetailCache | None = None):
         self.lock = threading.Lock()
         self.requests: dict[tuple, cf.Future] = {}
         self.unavailable: dict[tuple[str, str], str] = {}
         self.cache = cache
-        self.extra: Counter = Counter()
+        self.extra = 0
+        self.deadline = math.inf
+
+    def all_lists_read(self) -> None:
+        """From now on, only the ads are holding up the results."""
+        self.deadline = time.monotonic() + self.EXTRA_SECONDS
 
     def spare(self, request: tuple) -> bool:
         """Whether this scan can still download an ad that the search does not depend on."""
-        site, at_once = request_site(request)
         with self.lock:
             if request in self.requests or (self.cache and self.cache.has(request)):
                 return True
-            if self.extra.total() >= self.EXTRA_ADS or self.extra[site] >= self.EXTRA_ADS_IN_TURN * at_once:
+            if self.extra >= self.EXTRA_ADS or time.monotonic() > self.deadline:
                 return False
-            self.extra[site] += 1
+            self.extra += 1
             return True
 
     def load(self, request: tuple) -> tuple[dict, str | None]:
@@ -715,6 +765,7 @@ def scan_job_boards(
     review_keys = review_keys or set()
     refresh_keys = {row["dedupe_key"] for row in saved_jobs or [] if row.get("refresh_detail")}
     details = ScanDetails(cache)
+    wanted = compiled.matches_posting if compiled.narrow else None
     today = local_today_iso()
 
     counts = dict(postings=0, role=0, location=0, closed=0, seen=0, experience=0, unclear=0, pay=0, avoided=0,
@@ -740,7 +791,7 @@ def scan_job_boards(
             return [], f"Unsupported ATS: {company['ats']}"
         problem = None
         try:
-            postings = company["fetch"]() if company["ats"] == "feed" else read_listing(company, cache)
+            postings = read_listing(company, cache, wanted)
         except IncompleteResults as exc:
             postings, problem = exc.jobs, f"{exc}. {board_error(company, exc.__cause__)}"
         except Exception as exc:  # noqa: BLE001
@@ -750,7 +801,7 @@ def scan_job_boards(
     def evaluate(r: dict[str, Any]) -> tuple[str | dict, str | None]:
         error = None
         known = r["key"] in known_keys and not (r["key"] in review_keys and r["targeted"])
-        needs_detail = not (compiled.matches_role(r) and compiled.matches_place(r["location"]))
+        needs_detail = r["needs_cities"] or not compiled.matches_posting(r)
         skip = "cache" if mark_seen_only else applied.match(r) or ("seen" if known else None)
         refresh = skip == "seen" and r["key"] in refresh_keys
         if skip and not needs_detail and not refresh:
@@ -767,7 +818,7 @@ def scan_job_boards(
             if detail.get("closed") or (detail.get("closes") and detail["closes"] < today):
                 return "closed", None
             if detail.get("location") and r["location"] == "Australia":
-                r["location"] = detail["location"] + "; Australia"
+                r["location"] = name_places(detail["location"].split("; "))
             if detail.get("closes"):
                 r["closes"] = detail["closes"]
             if r["detail_loaded"]:
@@ -824,7 +875,7 @@ def scan_job_boards(
                     candidates.append((order, {"company": name, "link": job["url"], "location": job["location"], "matching": False}))
                 return
         # A multi-site Workday ad only names its cities in the detail response.
-        needs_cities = company["ats"] == "workday" and job["location"] == "Australia"
+        needs_cities = company["ats"] == "workday" and job["location"] == "Australia" and bool(compiled.locations)
         if not needs_cities and not compiled.matches_place(job["location"]):
             counts["location"] += 1
             return
@@ -840,6 +891,7 @@ def scan_job_boards(
         row = {
             **job,
             "detail_request": request,
+            "needs_cities": needs_cities,
             "reference": ref,
             "key": prefix + str(job["id"]),
             "company_id": company["id"],
@@ -877,10 +929,10 @@ def scan_job_boards(
                 consider(*entry)
 
     with SiteQueue(24) as queue:
-        with cf.ThreadPoolExecutor(max_workers=workers) as pool:
-            # Sources with many pages take the longest, so they start first.
-            slow_first = sorted(range(len(boards)), key=lambda i: boards[i]["ats"] not in ("feed", "workday"))
-            pending = {pool.submit(read_board, boards[i]): i for i in slow_first}
+        with SiteQueue(workers) as listings:
+            # Sources with many pages and sites with many lists take the longest, so they start first.
+            slow_first = sorted(range(len(boards)), key=lambda i: boards[i]["ats"] not in ("feed", "workday", "pageup"))
+            pending = {listings.submit(*board_site(boards[i]), read_board, boards[i]): i for i in slow_first}
             directories = sum(company["ats"] == "feed" for company in boards)
             learning: cf.Future | None = None
             if progress:
@@ -896,7 +948,8 @@ def scan_job_boards(
                 if registered is not None and candidates and not directories and learning is None:
                     # Every directory has been read. Check the employers behind their ads while the other boards load.
                     candidates.sort(key=lambda pair: pair[0])
-                    learning = pool.submit(verified_boards, [c for _, c in candidates], registered, cache=cache)
+                    learn = partial(verified_boards, [c for _, c in candidates], registered, cache=cache, wanted=wanted)
+                    learning = listings.submit("learning", 1, learn)
                 if progress:
                     progress("boards", done, len(boards))
             if learning and progress:
@@ -905,6 +958,7 @@ def scan_job_boards(
                 if preferences.get(employer_key(board["name"])) != "avoid":
                     discovered.append(board | {"id": f"{board['ats']}:{board['token']}", "count": len(postings)})
                     receive((1, position), discovered[-1], postings, None)
+        details.all_lists_read()
         with review_lock:
             all_read = True
             report_reviews()

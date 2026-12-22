@@ -12,7 +12,10 @@ def search_phrase(text: str) -> str:
 
 
 def covers(target: Place, place: Place, broad: bool = False) -> bool:
-    """Whether a posting is where the search looks: close to a town, or anywhere in a state or country."""
+    """Whether a posting is where the search looks: close to a town, or anywhere in a state or country.
+
+    A broad comparison also accepts an ad that only names the state or the country.
+    """
     countries = {place.country} if place.country else {town.country for town in place.towns}
     if target.country and target.country not in countries:
         return False
@@ -21,6 +24,8 @@ def covers(target: Place, place: Place, broad: bool = False) -> bool:
     if place.remote and not place.city and place.state in (None, target.state):
         # Remote work within the country can be done from here.
         return bool(place.country) and place.country in {target.country, *(town.country for town in target.towns)}
+    if broad and place == Place(target.country):
+        return True
     if not target.city:
         return target.state in (None, place.state, *(town.state for town in place.towns))
     if target.towns and place.towns:
@@ -38,7 +43,7 @@ def covers(target: Place, place: Place, broad: bool = False) -> bool:
 
 
 def matches_location(location: str, query: str, broad: bool = False) -> bool:
-    """Compare a posting with a search. A broad comparison also accepts ads that only name the right state."""
+    """Compare a posting with a search. A broad comparison also accepts ads that name no town."""
     places = read_places(location)
     if any(covers(target, place, broad) for target in read_places(query) for place in places):
         return True
