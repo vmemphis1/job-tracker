@@ -17,13 +17,13 @@ MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
 
 @router.post("/import")
-async def import_excel(
+def import_excel(
     file: UploadFile = File(...),
     overwrite_existing: bool = Query(default=False),
 ) -> dict[str, Any]:
     if not file.filename or not file.filename.lower().endswith((".xlsx", ".xlsm")):
         raise HTTPException(status_code=400, detail="Please upload an .xlsx Excel workbook.")
-    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    content = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="Workbooks larger than 20 MB are not accepted.")
     try:

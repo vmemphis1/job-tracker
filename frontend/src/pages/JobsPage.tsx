@@ -1,5 +1,5 @@
 import { AdzunaLink } from "../components/AdzunaLink";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ExternalLink, Plus } from "lucide-react";
 import { api } from "../api";
 import { APPLICATION_STATUSES, type Job, type JobLocation } from "../types";
@@ -46,9 +46,25 @@ function locationLabel(place: JobLocation) {
 
 const unspecifiedLocation: JobLocation = { country: null, city: null, remote: false };
 
-function locationsFor(job: Job): JobLocation[] {
-  return job.locations?.length ? job.locations : [unspecifiedLocation];
+/** The places of a job. An ad for a whole state or country is shown in its own words. */
+function locationText(job: Job, places: JobLocation[]) {
+  const labels = places.some((place) => place.city || place.remote) ? places.map(locationLabel) : [];
+  return labels.filter(Boolean).join("; ") || job.location || "—";
 }
+
+function experienceText(job: Job) {
+  if (job.years_required != null) return job.years_required === 0 ? "0 years" : job.years_required + "+ yrs";
+  if (job.level === "Early-career") return "Early career";
+  return ["Internship", "Experienced"].includes(job.level) ? job.level : "Unspecified";
+}
+
+const FILTERS: Record<string, (job: Job) => boolean> = {
+  Graduate: (job) => /\b(grad|graduate|graduates|trainee)\b/i.test(job.role + " " + job.level),
+  "Early career": (job) => /early.career|junior|graduate|entry.level|intern/i.test(job.role + " " + job.level),
+  Experienced: (job) => job.level === "Experienced",
+};
+
+const { compare } = new Intl.Collator();
 
 export function JobsPage({
   view,
@@ -91,64 +107,47 @@ export function JobsPage({
     };
   }, [view, sort, refreshKey, onNotify]);
 
-  const citiesByCountry = new Map<string, Set<string>>();
-  for (const job of jobs) {
-    for (const place of locationsFor(job)) {
-      const group = countryGroup(place);
-      const cities = citiesByCountry.get(group) ?? new Set<string>();
-      if (place.city) cities.add(place.city);
-      citiesByCountry.set(group, cities);
-    }
-  }
-  const countries = [...new Set([...citiesByCountry.keys(), country].filter(Boolean))].sort((a, b) =>
-    a.localeCompare(b),
+  // A wide search can save thousands of jobs, so the list is only worked out again when something changes.
+  const listed = useMemo(
+    () =>
+      jobs.map((job) => {
+        const places = job.locations?.length ? job.locations : [unspecifiedLocation];
+        const text = [job.role, job.company, job.location, ...places.map(locationLabel), job.track, job.notes, job.source];
+        return { job, places, text: text.join(" ").toLowerCase() };
+      }),
+    [jobs],
   );
-  const cities = [...new Set([...(citiesByCountry.get(country) ?? []), city].filter(Boolean))].sort(
-    (a, b) => a.localeCompare(b),
-  );
-  const matchingLocations = (job: Job) =>
-    locationsFor(job).filter(
-      (place) => (!country || countryGroup(place) === country) && (!city || place.city === city),
-    );
-  const results = jobs.filter((job) => {
-    if (!matchingLocations(job).length) return false;
-    if (applications && (filter ? job.status !== filter : job.status === "Rejected")) return false;
-    if (
-      filter === "Graduate" &&
-      !/\b(grad|graduate|graduates|trainee)\b/i.test(job.role + " " + job.level)
-    )
-      return false;
-    if (
-      filter === "Early career" &&
-      !/early.career|junior|graduate|entry.level|intern/i.test(job.role + " " + job.level)
-    )
-      return false;
-    const text = [
-      job.role,
-      job.company,
-      job.location,
-      ...locationsFor(job).map(locationLabel),
-      job.track,
-      job.notes,
-      job.source,
-    ]
-      .join(" ")
-      .toLowerCase();
-    return query
-      .trim()
-      .toLowerCase()
-      .split(/\s+/)
-      .every((term) => text.includes(term));
-  });
-  if (sort === "location") {
-    const key = (job: Job) =>
-      matchingLocations(job)
-        .map((place) =>
+  const { countries, cities } = useMemo(() => {
+    const places = listed.flatMap((row) => row.places);
+    const inCountry = places.filter((place) => countryGroup(place) === country).map((place) => place.city ?? "");
+    const names = (values: string[]) => [...new Set(values)].filter(Boolean).sort(compare);
+    return { countries: names([...places.map(countryGroup), country]), cities: names([...inCountry, city]) };
+  }, [listed, country, city]);
+  const results = useMemo(() => {
+    const terms = query.trim().toLowerCase().split(/\s+/);
+    const found = listed
+      .map((row) => ({
+        ...row,
+        places: row.places.filter(
+          (place) => (!country || countryGroup(place) === country) && (!city || place.city === city),
+        ),
+      }))
+      .filter(({ job, places, text }) => {
+        if (!places.length || !terms.every((term) => text.includes(term))) return false;
+        if (applications) return filter ? job.status === filter : job.status !== "Rejected";
+        return !filter || FILTERS[filter](job);
+      });
+    if (sort !== "location") return found;
+    return found
+      .map((row) => {
+        const keys = row.places.map((place) =>
           [place.country || "\uffff" + countryGroup(place), place.city ?? "\uffff"].join("\t"),
-        )
-        .sort((a, b) => a.localeCompare(b))[0];
-    results.sort((a, b) => key(a).localeCompare(key(b)));
-  }
+        );
+        return { row, key: keys.sort(compare)[0] };
+      })
+      .sort((a, b) => compare(a.key, b.key))
+      .map(({ row }) => row);
+  }, [listed, query, country, city, filter, sort, applications]);
   const last = Math.max(0, Math.ceil(results.length / 15) - 1);
   const currentPage = Math.min(last, page);
   const start = currentPage * 15;
@@ -202,7 +201,7 @@ export function JobsPage({
   }
 
   const rows = results.slice(start, start + 15);
-  const ids = rows.filter((job) => selected.includes(job.id)).map((job) => job.id);
+  const ids = rows.filter(({ job }) => selected.includes(job.id)).map(({ job }) => job.id);
   async function bulk(action: "archive" | "delete" | "set_status", status?: string) {
     if (
       !ids.length ||
@@ -269,7 +268,7 @@ export function JobsPage({
           onChange={(e) => updateFilters({ filter: e.target.value })}
         >
           <option value="">{applications ? "Active applications" : "All roles"}</option>
-          {(applications ? APPLICATION_STATUSES : ["Graduate", "Early career"]).map((s) => (
+          {(applications ? APPLICATION_STATUSES : Object.keys(FILTERS)).map((s) => (
             <option key={s}>{s}</option>
           ))}
         </select>
@@ -322,7 +321,7 @@ export function JobsPage({
                     type="checkbox"
                     aria-label="Select page"
                     checked={!!rows.length && ids.length === rows.length}
-                    onChange={(e) => setSelected(e.target.checked ? rows.map((j) => j.id) : [])}
+                    onChange={(e) => setSelected(e.target.checked ? rows.map(({ job }) => job.id) : [])}
                   />
                 </th>
               )}
@@ -344,7 +343,7 @@ export function JobsPage({
             </tr>
           </thead>
           <tbody>
-            {rows.map((job) => (
+            {rows.map(({ job, places }) => (
               <tr key={job.id}>
                 {applications && (
                   <td>
@@ -363,27 +362,25 @@ export function JobsPage({
                   </td>
                 )}
                 <td>
-                  <button className="link" onClick={() => onSelectJob(job)}>
-                    {job.role}
-                  </button>
-                  {/^https?:\/\//i.test(job.link) && (
-                    <a
-                      className="inline-block ml-2"
-                      href={job.link}
-                      target="_blank"
-                      rel="noreferrer"
-                      aria-label={"Open posting for " + job.role}
-                    >
-                      <ExternalLink size={13} />
-                    </a>
-                  )}
+                  <div className="flex items-start gap-2">
+                    <button className="link" onClick={() => onSelectJob(job)}>
+                      {job.role}
+                    </button>
+                    {/^https?:\/\//i.test(job.link) && (
+                      <a
+                        className="mt-0.5 shrink-0"
+                        href={job.link}
+                        target="_blank"
+                        rel="noreferrer"
+                        aria-label={"Open posting for " + job.role}
+                      >
+                        <ExternalLink size={13} />
+                      </a>
+                    )}
+                  </div>
                 </td>
                 <td>{job.company}{job.source === "Adzuna" && <div><AdzunaLink link={job.link} /></div>}</td>
-                <td title={job.location || undefined}>
-                  {matchingLocations(job).map(locationLabel).filter(Boolean).join("; ") ||
-                    job.location ||
-                    "—"}
-                </td>
+                <td title={job.location || undefined}>{locationText(job, places)}</td>
                 {applications ? (
                   <>
                     <td>{formatShortDate(job.applied_at)}</td>
@@ -391,15 +388,7 @@ export function JobsPage({
                   </>
                 ) : (
                   <>
-                    <td>
-                      {job.years_required != null
-                        ? job.years_required === 0
-                          ? "0 years"
-                          : job.years_required + "+ yrs"
-                        : job.level === "Early-career"
-                          ? "Early career"
-                          : "Unspecified"}
-                    </td>
+                    <td>{experienceText(job)}</td>
                     <td>{formatShortDate(job.closes_date)}</td>
                     <td>
                       <div className="flex gap-3 whitespace-nowrap">

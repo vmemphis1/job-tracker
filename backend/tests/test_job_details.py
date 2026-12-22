@@ -77,7 +77,7 @@ def test_rate_limit_preserves_summary_and_stops_requests_for_site(monkeypatch):
     for job_id in ("1", "2"):
         assert "429" in details.load(("lever", "example", job_id))[1]
     assert len(calls) == 2
-    assert scanner.fetch_saved_description("feed:example:123", url) == ""
+    assert scanner.fetch_saved_ad("feed:example:123", url, "Nurse", "Sydney") is None
 
 
 def test_later_scan_retries_missing_details_without_touching_applications(tmp_path, monkeypatch):
@@ -113,3 +113,41 @@ def test_later_scan_retries_missing_details_without_touching_applications(tmp_pa
         assert saved["detail_loaded"] and saved["years_required"] == 1 and "72000" in saved["pay"]
         assert applied["description"] == "Summary" and applied["status"] == "Applied"
 
+
+
+def test_a_list_leaves_out_the_ads_and_opening_a_job_loads_its_ad(tmp_path, monkeypatch):
+    client = _make_client(tmp_path, monkeypatch)
+    ad = "Requires 2 years of experience. Annual salary AUD 82000."
+    links = {name: f"https://jobs.lever.co/clinic/{name}" for name in ("new", "applied", "gone")}
+    with db.db_session() as conn:
+        for name, link in links.items():
+            conn.execute(
+                """INSERT INTO jobs (bucket, status, dedupe_key, company, role, location, link, description, pay, detail_loaded,
+                   created_at, updated_at) VALUES (?, ?, ?, ?, 'Nurse', 'Brisbane, Australia', ?, 'Summary', 'Not stated', 0, '2026-01-01', '2026-01-01')""",
+                ("tracked" if name == "applied" else "new_find", "Applied" if name == "applied" else "Not started",
+                 f"lever:clinic:{name}", name, link),
+            )
+    calls = []
+
+    def lookup(url):
+        calls.append(url)
+        if url.endswith("gone"):
+            httpx.Response(404, request=httpx.Request("GET", url)).raise_for_status()
+        return {"descriptionPlain": ad}
+
+    monkeypatch.setattr(scanner, "fetch_board", lookup)
+    listed = {job["company"]: job for job in client.get("/api/jobs?bucket=all").json()}
+    assert len(listed) == 3 and not calls and all(job["description"] == "" for job in listed.values())
+
+    def opened(name):
+        return client.post(f"/api/jobs/{listed[name]['id']}/open").json()
+
+    job = opened("new")
+    assert (job["description"], job["years_required"], job["updated_at"]) == (ad, 2, "2026-01-01") and "82,000" in job["pay"].replace("82000", "82,000")
+    # Applications keep the facts they were saved with, and an ad that is gone leaves the summary.
+    applied = opened("applied")
+    assert (applied["description"], applied["years_required"], applied["pay"]) == (ad, None, "Not stated")
+    assert opened("gone")["description"] == "Summary"
+    before = len(calls)
+    assert opened("new")["description"] == opened("applied")["description"] == ad and len(calls) == before
+    assert client.post("/api/jobs/9999/open").status_code == 404

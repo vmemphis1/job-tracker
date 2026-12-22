@@ -1,0 +1,388 @@
+"""Finding every job there is: new employer boards, deeper searches and places in the way ads write them."""
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from app import database as db
+from app.schemas import ScanFilters, ScanTriggerRequest
+from app.services import australian_boards, discovery, employer_boards as boards, scanner, scheduler
+from app.services.board_http import DisallowedHostError, IncompleteResults, _check_destination, search_in_rounds
+from app.services.detail_cache import DetailCache
+from app.services.scan_search import matches_location
+from tests.test_api import _make_client
+from tests.test_discovery import posting, source
+
+SITE = "https://usyd.wd105.myworkdayjobs.com"
+AD = SITE + "/en-US/USYD_Careers/job/Camperdown-Campus/Research-Officer_0141234-1?source=directory"
+
+
+@pytest.fixture
+def database(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "scan.db")
+    db.init_db()
+
+
+# ------------------------------------------------------------------ Workday employers
+@pytest.mark.parametrize("path, allowed", [
+    ("/USYD_Careers", True), ("/en-US/USYD_Careers", True), ("/wday/cxs/usyd/USYD_Careers/jobs", True),
+    ("/wday/cxs/usyd/USYD_Careers/job/Sydney/Tutor_01", True), ("/wday/cxs/another/USYD_Careers/jobs", False),
+    ("/wday/authgwy/usyd/login", False), ("/USYD_Careers/login", False), ("/", False),
+    ("/wday/cxs/usyd/USYD_Careers/job/../../../authgwy", False),
+])
+def test_only_the_job_pages_of_a_workday_site_can_be_opened(path, allowed):
+    request = httpx.Request("GET", SITE + path)
+    if allowed:
+        _check_destination(request)
+    else:
+        with pytest.raises(DisallowedHostError):
+            _check_destination(request)
+    with pytest.raises(DisallowedHostError):
+        _check_destination(httpx.Request("GET", "https://usyd.wd105.myworkdayjobs.com.example.org" + path))
+
+
+def test_workday_ads_name_their_board():
+    assert boards.workday_reference(AD) == ("usyd.wd105/USYD_Careers", "0141234")
+    # An employer in the catalogue keeps its name there, and a job keeps its number on every site of the employer.
+    link = "https://kiongroup.wd3.myworkdayjobs.com/{}/job/Belrose-NSW/Graduate-Engineer_JR-0099412{}"
+    assert boards.workday_reference(link.format("en-US/kiongroup", "-1")) == ("kiongroup", "JR-0099412")
+    assert boards.workday_reference(link.format("KION_SCS", "")) == ("kiongroup.wd3/KION_SCS", "JR-0099412")
+    for link in ("https://usyd.wd105.myworkdayjobs.com/job/Sydney/Tutor_01", "https://example.org/a/job/Sydney/Tutor_01"):
+        assert boards.workday_reference(link) is None
+    for token in ("usyd", "usyd.wd105/", "usyd.wd105/a/b", "../usyd.wd105/a", "usyd.example/a"):
+        with pytest.raises(ValueError):
+            boards.workday_site(token)
+
+
+@pytest.mark.parametrize("link, board", [
+    ("https://boards.greenhouse.io/example", ("greenhouse", "example")),
+    ("job-boards.eu.greenhouse.io/example/jobs/123?gh_src=1", ("greenhouse", "example")),
+    ("https://boards.greenhouse.io/embed/job_board?for=example", ("greenhouse", "example")),
+    ("https://jobs.eu.lever.co/example/0f3a-11", ("lever", "example")),
+    ("jobs.ashbyhq.com/Example%20Labs", ("ashby", "Example Labs")),
+    ("https://careers.smartrecruiters.com/ExampleHealth", ("smartrecruiters", "ExampleHealth")),
+    ("https://example.jobs.personio.de/job/12?language=en", ("personio", "example")),
+    ("https://usyd.wd105.myworkdayjobs.com/en-AU/USYD_Careers?q=nurse", ("workday", "usyd.wd105/USYD_Careers")),
+    (AD, ("workday", "usyd.wd105/USYD_Careers")),
+    ("https://kiongroup.wd3.myworkdayjobs.com/KIONGroup", ("workday", "kiongroup")),
+    # Without the name of a career site there is no board to read.
+    ("https://usyd.wd105.myworkdayjobs.com/en-AU", None), ("https://jobs.lever.co/", None),
+    ("https://boards.greenhouse.io/embed/job_board", None),
+    ("https://jobs.lever.co/%2e%2e", None), ("https://jobs.lever.co.example.org/example", None),
+    ("https://jobs.lever.co@example.org/example", None), ("https://[example", None), ("Example", None), ("", None),
+])
+def test_a_link_to_a_careers_page_names_its_board(link, board):
+    assert discovery.board_from_link(link) == board
+
+
+def test_an_employer_can_be_added_by_its_careers_page(tmp_path, monkeypatch):
+    client = _make_client(tmp_path, monkeypatch)
+    prefs = "/api/companies/preferences"
+
+    def add(name, link):
+        return client.put(prefs, json={"name": name, "preference": "favourite", "board_link": link})
+
+    assert add("Example University", "https://usyd.wd105.myworkdayjobs.com/en-AU/USYD_Careers").status_code == 204
+    board = next(board for board in client.get("/api/companies").json() if board["name"] == "Example University")
+    assert (board["ats"], board["token"], board["enabled"], board["targeted"]) == ("workday", "usyd.wd105/USYD_Careers", True, True)
+    assert add("Another University", "https://usyd.wd105.myworkdayjobs.com/USYD_Careers").status_code == 409
+
+    unsupported = add("Example Hospital", "https://hospital.example.org/careers")
+    assert unsupported.status_code == 422 and "Greenhouse" in unsupported.json()["detail"]
+    assert [saved["name"] for saved in client.get(prefs).json()] == ["Example University"]
+
+    def unreachable(_):
+        raise httpx.ConnectError("[Errno 111] Connection refused")
+
+    monkeypatch.setitem(scanner.FETCHERS, "workday", unreachable)
+    result = client.post(f"/api/companies/{board['id']}/test").json()
+    assert (result["ok"], result["error"]) == (False, "The site could not be reached")
+
+
+def workday_server(monkeypatch, facets, total=2):
+    asked = []
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200)
+        body = json.loads(request.content)
+        asked.append(body["appliedFacets"])
+        number = body["offset"]
+        return httpx.Response(200, json={"total": total, "facets": facets, "jobPostings": [{
+            "title": "Tutor", "locationsText": "Camperdown Campus", "externalPath": f"/job/Sydney/Tutor_{number}",
+        }]})
+
+    monkeypatch.setattr(boards, "board_client", lambda: httpx.Client(transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(boards, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(boards, "_workday_requests", {})
+    return asked
+
+
+def test_a_new_workday_site_is_searched_in_australia(monkeypatch):
+    company = {"ats": "workday", "token": "usyd.wd105/USYD_Careers"}
+    country = {"facetParameter": "locationCountry", "values": [
+        {"descriptor": "New Zealand", "id": "nz"}, {"descriptor": "Australia", "id": boards.WORKDAY_AU}]}
+    asked = workday_server(monkeypatch, [{"facetParameter": "timeType", "values": [{"descriptor": "Full time", "id": "1"}]},
+                                         {"facetParameter": "locationMainGroup", "values": [country]}])
+    jobs = boards.fetch_workday(company)
+    assert asked == [{}, {"locationCountry": [boards.WORKDAY_AU]}, {"locationCountry": [boards.WORKDAY_AU]}]
+    assert [job["url"] for job in jobs] == [f"{SITE}/USYD_Careers/job/Sydney/Tutor_{number}" for number in (0, 1)]
+    # A university has no choice of country, so everything is read.
+    asked = workday_server(monkeypatch, [])
+    assert len(boards.fetch_workday(company)) == 2 and asked == [{}, {}]
+    # A company with thousands of jobs elsewhere is left alone.
+    workday_server(monkeypatch, [], total=4_000)
+    with pytest.raises(ValueError, match="other countries"):
+        boards.fetch_workday(company)
+
+
+def listed(*numbers, title="Accountant"):
+    return [{"id": f"/job/Sydney/Role_{number}", "url": f"{SITE}/USYD_Careers/job/Sydney/Role_{number}", "title": title,
+             "location": "Sydney, Australia", "posted": None, "desc": None} for number in numbers]
+
+
+def test_employers_behind_australian_ads_are_read_in_the_same_scan(monkeypatch):
+    """The directory only has the university's research job. Its own site also has work for an accountant."""
+    monkeypatch.setitem(scanner.FETCHERS, "workday", lambda _: listed("0141234-2", "0150000"))
+    monkeypatch.setattr(scanner, "workday_detail", lambda *_: {"desc": "Prepare our accounts."})
+    search = ScanFilters(roles=["Accountant"], location="Sydney, Australia")
+
+    def scan(location="Sydney NSW", link=AD, **options):
+        ad = posting(company="University of Sydney", title="Research Officer", url=link, location=location)
+        return scanner.scan_job_boards([source([ad])], set(), filters=search, **options)
+
+    result = scan(registered=set())
+    assert [(board["name"], board["ats"], board["token"]) for board in result["discovered"]] == [
+        ("University of Sydney", "workday", "usyd.wd105/USYD_Careers")]
+    assert [job["link"] for job in result["flagged"]] == [
+        f"{SITE}/USYD_Careers/job/Sydney/Role_{number}" for number in ("0141234-2", "0150000")]
+    # Nothing is learned from ads elsewhere, employers to avoid, boards on the list already or when learning is off.
+    assert not scan(location="San Francisco, CA", registered=set())["discovered"]
+    assert not scan(location="Perth, Australia", registered=set())["discovered"]
+    assert not scan(registered=set(), preferences={"university of sydney": "avoid"})["discovered"]
+    assert not scan(registered={("workday", "USYD.wd105/usyd_careers")})["discovered"]
+    assert not scan()["discovered"]
+
+
+def test_a_board_is_only_learned_when_it_lists_the_ad(database, monkeypatch):
+    reads = []
+
+    def read(answer):
+        def fetch(_):
+            reads.append(1)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        monkeypatch.setitem(scanner.FETCHERS, "workday", fetch)
+        cache = DetailCache()
+        found = scanner.verified_boards([{"company": "University", "link": AD, "location": "Sydney"}], set(), cache=cache)
+        cache.save()
+        return found
+
+    # A site that cannot be reached is asked again by the next scan.
+    assert not read(httpx.ConnectTimeout("No answer"))
+    assert not read(boards.SiteBusy("Come back later"))
+    # A site without the job is left alone for a few days.
+    assert not read(listed("0999999"))
+    assert len(reads) == 3
+    assert not read(listed("0141234"))
+    assert len(reads) == 3
+    with db.db_session() as conn:
+        conn.execute("DELETE FROM job_details")
+    (board, jobs), = read(listed("0141234"))
+    assert board["token"] == "usyd.wd105/USYD_Careers" and len(jobs) == 1
+
+
+def test_only_a_few_workday_employers_are_added_at_a_time(monkeypatch):
+    monkeypatch.setitem(scanner.FETCHERS, "workday", lambda _: listed("0141234"))
+    monkeypatch.setitem(scanner.FETCHERS, "lever", lambda _: [posting()])
+    ads = [{"company": f"University {n}", "link": AD.replace("usyd", f"uni{n}"), "location": "Sydney"} for n in range(9)]
+    ads += [{"company": f"Team {n}", "link": f"https://jobs.lever.co/team{n}/123"} for n in range(20)]
+    found = scanner.verified_boards(ads, set())
+    assert len(found) == 15
+    assert sum(board["ats"] == "workday" for board, _ in found) == scanner.NEW_WORKDAY_BOARDS
+
+
+def test_an_ad_that_a_new_board_does_not_list_is_closed(monkeypatch):
+    monkeypatch.setitem(scanner.FETCHERS, "lever", lambda _: [posting(desc="Care for patients")])
+    link = "https://jobs.lever.co/team/"
+    result = scanner.scan_job_boards([source([posting(url=link + "123"), posting("2", url=link + "2", title="Nurse")])], set(), registered=set())
+    assert [job["source"] for job in result["flagged"]] == ["Lever"]
+    assert result["counts"]["closed"] == result["counts"]["duplicates"] == 1
+
+
+# ------------------------------------------------------------------ Results that arrive in part
+def test_deeper_pages_share_the_requests_with_the_other_queries():
+    asked = []
+
+    def search(query):
+        asked.append(query)
+        term, page = query
+        return [{"id": f"{term}{page}"}], (term, page + 1) if term == "nurse" else None
+
+    jobs = search_in_rounds(search, [("nurse", 1), *((f"other{n}", 1) for n in range(12))], 10)
+    assert len(jobs) == len(asked) == 10
+    # Six first pages leave room for the second page of the main query, and then for more of the others.
+    assert set(asked) == {("nurse", 1), ("nurse", 2), *((f"other{n}", 1) for n in range(8))}
+
+
+def test_a_failure_keeps_the_jobs_found_before_it(monkeypatch):
+    def search(query):
+        if query == 2:
+            raise httpx.ReadTimeout("No answer")
+        return [{**posting(str(query)), "desc": "Care for patients"}], query + 1
+
+    with pytest.raises(IncompleteResults) as failure:
+        search_in_rounds(search, [1], 10)
+    assert [job["id"] for job in failure.value.jobs] == ["1"]
+    with pytest.raises(httpx.ReadTimeout):
+        search_in_rounds(search, [2], 10)
+
+    feed = source([], "qld", complete=True) | {"fetch": lambda: search_in_rounds(search, [1], 10)}
+    result = scanner.scan_job_boards([feed], set())
+    assert len(result["flagged"]) == 1 and result["sources"][0] == {"name": "qld", "count": 1, "complete": False}
+    assert result["errors"][0]["error"] == "Only some of the results could be read. The site took too long to respond"
+    # Jobs missing from half a list may still be open.
+    assert not result["live_boards"]
+
+
+def test_smart_jobs_keeps_the_terms_that_worked(monkeypatch):
+    def page(url, **_):
+        if "teacher" in url.lower():
+            raise httpx.ReadTimeout("No answer")
+        return "page"
+
+    monkeypatch.setattr(australian_boards, "fetch_board", page)
+    monkeypatch.setattr(australian_boards, "qld_page", lambda _: [posting(title="Registered Nurse")])
+    with pytest.raises(IncompleteResults) as failure:
+        australian_boards.smart_jobs(["nurse", "teacher"])
+    assert [job["title"] for job in failure.value.jobs] == ["Registered Nurse"]
+
+
+# ------------------------------------------------------------------ Adzuna
+def adzuna(monkeypatch, search, answer):
+    """Run the Adzuna sources of a search and return the jobs and what each request asked for."""
+    asked = []
+
+    def respond(request):
+        asked.append(dict(request.url.params) | {"market": request.url.path.split("/")[4], "page": int(request.url.path.split("/")[-1])})
+        return httpx.Response(200, json=answer(asked[-1]))
+
+    monkeypatch.setattr(discovery, "board_client", lambda: httpx.Client(transport=httpx.MockTransport(respond)))
+    feeds = [feed for feed in discovery.sources(search, ("id", "key")) if feed["token"].startswith("adzuna")]
+    return [job for feed in feeds for job in feed["fetch"]()], asked
+
+
+def adzuna_ads(count, number=0, area=("Australia", "New South Wales", "Sydney Region", "Parramatta")):
+    return {"count": count, "results": [{
+        "id": str(number), "title": "Registered Nurse", "redirect_url": f"https://www.adzuna.com.au/details/{number}",
+        "company": {"display_name": "Hospital"}, "location": {"area": list(area)}, "description": "Care for patients",
+    }]}
+
+
+@pytest.mark.parametrize("location, area", [
+    ("Sydney, Australia", {"where": "Sydney", "distance": "50"}),
+    ("New South Wales, Australia", {"location0": "Australia", "location1": "New South Wales"}),
+    ("Australia", {}), ("Remote", {}), ("Remote, Australia", {}),
+])
+def test_adzuna_searches_near_the_place(monkeypatch, location, area):
+    jobs, asked = adzuna(monkeypatch, ScanFilters(roles=["Nurse"], location=location), lambda _: adzuna_ads(1))
+    assert {key: asked[0][key] for key in ("where", "distance", "location0", "location1") if key in asked[0]} == area
+    assert asked[0]["what"] == "nurse" and asked[0]["results_per_page"] == "50"
+    assert jobs[0]["location"] == "Parramatta, New South Wales, Australia"
+
+
+def test_adzuna_reads_on_through_the_ads_with_the_words_in_the_title(monkeypatch):
+    def answer(query):
+        return adzuna_ads(5_000 if query["what"] == "nurse" else 1, number=f"{query['what']}{query['page']}{'title_only' in query}")
+
+    jobs, asked = adzuna(monkeypatch, ScanFilters(roles=["Nurse"], location="Sydney, Australia"), answer)
+    assert len(asked) == discovery.ADZUNA_REQUESTS
+    deeper = [query for query in asked if "title_only" in query]
+    assert {query["title_only"] for query in deeper} == {"nurse"} and max(query["page"] for query in deeper) > 3
+    assert all(query["page"] == 1 for query in asked if "title_only" not in query)
+    assert len(jobs) == len(asked)
+
+
+def test_adzuna_shares_its_requests_between_countries_and_widens_an_empty_search(monkeypatch):
+    search = ScanFilters(roles=["Nurse"], location="Sydney, Australia; Auckland, New Zealand", experience="entry_level")
+    _, asked = adzuna(monkeypatch, search, lambda _: adzuna_ads(5_000))
+    assert [sum(query["market"] == market for query in asked) for market in ("au", "nz")] == [10, 10]
+    # A town that Adzuna does not know gives no results at all.
+    jobs, asked = adzuna(monkeypatch, ScanFilters(roles=["Nurse"], location="Longreach, Australia"),
+                         lambda query: adzuna_ads(0) | {"results": []} if "where" in query else adzuna_ads(1))
+    assert jobs and sum("where" not in query for query in asked) <= 5
+
+
+# ------------------------------------------------------------------ Places
+@pytest.mark.parametrize("search, places", [
+    ("Sydney, Australia", ["Parramatta NSW", "North Sydney", "Macquarie Park, NSW, Australia", "Penrith NSW 2750", "Campbelltown, NSW"]),
+    ("Melbourne, Australia", ["Werribee, Victoria", "Dandenong South", "Sydney or Melbourne", "Elgar Campus, VIC, Australia",
+                              "Sydney, Australia (Remote)"]),
+    ("Brisbane, Australia", ["Ipswich, QLD", "Remote, Australia", "Queensland, Australia"]),
+    ("New South Wales, Australia", ["Sydney, NSW", "Remote, Australia", "Newcastle, NSW"]),
+    ("Newcastle, Australia", ["Newcastle", "Newcastle, NSW"]), ("Hobart, Australia", ["Australia (Remote)"]),
+    ("San Francisco, United States", ["Oakland, CA", "California", "Remote - California", "Remote (US)"]),
+    ("New York City, United States", ["Brooklyn, NY"]), ("Canberra, Australia", ["Queanbeyan NSW"]),
+    ("Gold Coast, Australia", ["Tweed Heads NSW"]), ("Wodonga, Australia", ["Albury"]), ("Western Australia", ["Perth, WA"]),
+    ("New Zealand", ["Auckland", "Christchurch, Canterbury, New Zealand"]), ("Ireland", ["Dublin"]),
+])
+def test_ads_near_a_searched_place_match(search, places):
+    assert [place for place in places if not matches_location(place, search, broad=True)] == []
+
+
+@pytest.mark.parametrize("search, places", [
+    ("Sydney, Australia", ["Newcastle, NSW", "Wollongong, NSW", "Central Coast, NSW", "Australia", "Queensland"]),
+    ("Melbourne, Australia", ["Geelong, VIC", "Elgar Campus, Australia", "Remote, Sydney", "Melbourne FL"]),
+    ("Brisbane, Australia", ["Gold Coast", "Remote", "Remote - US"]), ("New South Wales, Australia", ["Melbourne, VIC", "Australia"]),
+    ("Newcastle, Australia", ["Newcastle, UK", "Newcastle upon Tyne"]), ("Australia", ["APAC", "Perth, Scotland"]),
+    ("London, United Kingdom", ["London, Ontario, Canada"]), ("San Francisco, United States", ["San Jose, CA"]),
+    ("Ballarat, Australia", ["Elgar Campus, VIC, Australia"]), ("Western Australia", ["Seattle, WA"]),
+    ("Queensland, Australia", ["Tweed Heads NSW"]), ("United Kingdom", ["Christchurch, Canterbury, New Zealand"]),
+])
+def test_ads_elsewhere_do_not_match(search, places):
+    assert [place for place in places if matches_location(place, search, broad=True)] == []
+
+
+@pytest.mark.parametrize("text, state, places", [
+    ("Brisbane Inner City, Sunshine Coast", "QLD", "Brisbane, Australia; Sunshine Coast, Australia"),
+    ("Various", "QLD", "Queensland, Australia"), ("", "QLD", "Queensland, Australia"),
+    ("Adelaide Metro Southern", "SA", "Adelaide, Australia"), ("Regional SA", "SA", "South Australia"),
+    ("South", "TAS", "Tasmania, Australia"), ("Clayton campus", "VIC", "Clayton, Australia"), ("Malaysia", "VIC", "Malaysia"),
+    ("Aus - Sydney, Aus - Melbourne", None, "Sydney, Australia; Melbourne, Australia"),
+    ("NZ - Auckland", None, "Auckland, New Zealand"), ("Aus - NSW Regional", None, "New South Wales, Australia"),
+])
+def test_government_and_university_work_areas_are_read(text, state, places):
+    assert australian_boards.au_locations(text, state) == places
+
+
+@pytest.mark.parametrize("text, places", [
+    ("Portland +1", "Portland, Australia"), ("Wellington +3", "Wellington, New Zealand"), ("Melbourne FL", "Melbourne, United States"),
+    ("Kingswood +1", "Kingswood, Australia"), ("Milano", "Milan, Italy"), ("Alexandria | Mascot", "Alexandria, Australia; Mascot, Australia"),
+    ("Unknown", "Australia"), ("CBD +1", "Australia"), ("Islandwide", "Singapore"), ("Vic", "Victoria, Australia"),
+])
+def test_places_in_an_australian_directory_are_read(text, places):
+    assert australian_boards.directory_locations(text) == places
+
+
+# ------------------------------------------------------------------ Ads that leave out what experience they need
+def test_jobs_with_unclear_experience_are_counted_and_can_be_added_by_scanning_again(tmp_path, monkeypatch):
+    client = _make_client(tmp_path, monkeypatch)
+    with db.db_session() as conn:
+        conn.execute("UPDATE companies SET enabled=0")
+    ads = ["New graduates are welcome.", "You have at least 5 years of experience.", "Join our friendly team."]
+    rows = [posting(str(i), f"Employer {i}", "Accountant", desc=ad) for i, ad in enumerate(ads)]
+    monkeypatch.setattr(scheduler, "sources", lambda *_: [source(rows)])
+    monkeypatch.setattr(scanner, "fetch_page_description", lambda url: "")
+
+    def scan(**options):
+        with db.db_session() as conn:
+            run_id = conn.execute("INSERT INTO scan_runs (started_at,status,trigger) VALUES ('2026-01-01','running','manual')").lastrowid
+        filters = ScanFilters(experience="entry_level", **options)
+        scheduler.ScanManager()._run_scan_worker(run_id, ScanTriggerRequest(filters=filters))
+        summary = client.get("/api/scans?limit=1").json()[0]["summary"]
+        return [job["company"] for job in summary["flagged_job_items"]], summary["counts"]["experience"], summary["counts"]["unclear"]
+
+    assert scan() == (["Employer 0"], 2, 1)
+    assert scan(include_unknown_experience=True) == (["Employer 2"], 1, 0)

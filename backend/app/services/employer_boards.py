@@ -7,11 +7,12 @@ import threading
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 
 from app.job_locations import with_country
+from app.services.australian_boards import name_places
 from app.services.board_http import board_client, fetch_board, strip_html
 from app.services.job_details import page_description
 
@@ -107,7 +108,7 @@ def virgin_description(slug: str) -> str:
     return page_description(page, "careers.virginaustralia.com")
 
 
-# Only these public job sites are supported. Tokens never supply a host or URL.
+# Career sites in the starter list, with the Workday server that each one is on.
 WORKDAY_SITES = {
     "kiongroup": ("wd3", "kiongroup"),
     "cba": ("wd3", "CommBank_Careers"),
@@ -115,17 +116,63 @@ WORKDAY_SITES = {
     "lseg": ("wd3", "Careers"),
     "adobe": ("wd5", "external_experienced"),
 }
+# The token of a site that was learned from an ad names all three parts, as in usyd.wd105/USYD_Careers.
+WORKDAY_TOKEN = re.compile(r"([a-z0-9][a-z0-9-]*)\.(wd\d{1,3})/([\w-]+)")
 WORKDAY_AU = "d903bb3fedad45039383f6de334ad4db"
+WORKDAY_PAGE = 20
 
 
-def workday_urls(token: str) -> tuple[str, str]:
-    cluster, site = WORKDAY_SITES[token]
-    base = f"https://{token}.{cluster}.myworkdayjobs.com"
-    return f"{base}/{site}", f"{base}/wday/cxs/{token}/{site}"
+class WorkdaySite(NamedTuple):
+    employer: str
+    server: str
+    name: str
+
+    @property
+    def page(self) -> str:
+        return f"https://{self.employer}.{self.server}.myworkdayjobs.com/{self.name}"
+
+    @property
+    def api(self) -> str:
+        return f"https://{self.employer}.{self.server}.myworkdayjobs.com/wday/cxs/{self.employer}/{self.name}"
 
 
-# Keep public Workday sessions sequential to avoid concurrent bursts on a cluster.
-_workday_lock = threading.Lock()
+def workday_site(token: str) -> WorkdaySite:
+    if token in WORKDAY_SITES:
+        return WorkdaySite(token, *WORKDAY_SITES[token])
+    learned = WORKDAY_TOKEN.fullmatch(token)
+    if not learned:
+        raise ValueError("Unknown Workday board")
+    return WorkdaySite(*learned.groups())
+
+
+def requisition(address: str) -> str:
+    """The job number at the end of a Workday address. Every site of an employer adds its own ending, as in JR-0099412-1."""
+    number = address.partition("?")[0].rstrip("/").rpartition("/")[2].rpartition("_")[2]
+    return re.sub(r"(?<=\d{3})-\d{1,2}$", "", number)
+
+
+WORKDAY_LINK = re.compile(
+    r"https://([a-z0-9][a-z0-9-]*)\.(wd\d{1,3})\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?(?![a-z]{2}-[A-Z]{2}/?$)([\w-]+)"
+    r"(?:(/job/[^?#]+)|(?=[/?#]|$))"
+)
+
+
+def workday_board(link: str) -> str | None:
+    """The board behind a link to a Workday career site or to one of its ads."""
+    found = WORKDAY_LINK.match(link)
+    if not found:
+        return None
+    employer, server, name = found.groups()[:3]
+    for token, (known_server, known_name) in WORKDAY_SITES.items():
+        if (token, known_server, known_name.casefold()) == (employer, server, name.casefold()):
+            return token
+    return f"{employer}.{server}/{name}"
+
+
+def workday_reference(link: str) -> tuple[str, str] | None:
+    """The board that a Workday ad belongs to and its job number."""
+    found = WORKDAY_LINK.match(link)
+    return (workday_board(link), requisition(link)) if found and found[4] else None
 
 
 def _retry_delay(value: str, fallback: float) -> float:
@@ -136,6 +183,10 @@ def _retry_delay(value: str, fallback: float) -> float:
         return max(0, (when - datetime.now(timezone.utc)).total_seconds())
     except (ValueError, TypeError, OverflowError):
         return fallback
+
+
+class SiteBusy(ValueError):
+    """The site has asked for a pause that is longer than a scan can wait."""
 
 
 class WorkdayRequests:
@@ -151,7 +202,7 @@ class WorkdayRequests:
             for attempt, fallback in enumerate((2, 5, 30)):
                 delay = self.next_request - time.monotonic()
                 if delay > budget:
-                    raise ValueError("Workday rate limit. Board check deferred until a later scan.")
+                    raise SiteBusy("Workday rate limit. Board check deferred until a later scan.")
                 if delay > 0:
                     time.sleep(delay)
                     budget -= delay
@@ -167,27 +218,65 @@ class WorkdayRequests:
                         raise
 
 
-_workday_requests = {token: WorkdayRequests() for token in WORKDAY_SITES}
+# Read one employer at a time on each Workday server to avoid concurrent bursts.
+_server_locks: dict[str, threading.Lock] = {}
+_workday_requests: dict[str, WorkdayRequests] = {}
+_workday_setup = threading.Lock()
+
+
+def _server_lock(site: WorkdaySite) -> threading.Lock:
+    with _workday_setup:
+        return _server_locks.setdefault(site.server, threading.Lock())
+
+
+def _requests_to(site: WorkdaySite) -> WorkdayRequests:
+    with _workday_setup:
+        return _workday_requests.setdefault(site.employer, WorkdayRequests())
 
 
 def _workday_page(client, method, url, **kwargs):
     return client.request(method, url, **kwargs).raise_for_status()
 
 
+def _australian_filter(facets: list[dict]) -> dict[str, list[str]] | None:
+    """Find the site's own filter for Australia. Filters can be nested in groups."""
+    for facet in facets:
+        for value in facet.get("values") or []:
+            if value.get("id") == WORKDAY_AU or value.get("descriptor") == "Australia":
+                return {facet["facetParameter"]: [value["id"]]}
+            if value.get("values") and (found := _australian_filter([value])):
+                return found
+    return None
+
+
 def fetch_workday(company: dict[str, Any]) -> list[dict]:
-    site, api = workday_urls(company["token"])
-    requests = _workday_requests[company["token"]]
+    """Read an employer's jobs in Australia."""
+    site = workday_site(company["token"])
+    requests = _requests_to(site)
     jobs: dict[str, dict] = {}
-    with _workday_lock, board_client() as client:
+    with _server_lock(site), board_client() as client:
         client.headers["Accept"] = "application/json"
-        requests.run(_workday_page, client, "GET", site)
+        requests.run(_workday_page, client, "GET", site.page)
+
+        def search(filters: dict[str, list[str]], offset: int) -> dict[str, Any]:
+            return requests.run(_workday_page, client, "POST", site.api + "/jobs", headers={"Referer": site.page}, json={
+                "appliedFacets": filters, "offset": offset, "limit": WORKDAY_PAGE, "searchText": "",
+            }).json()
+
+        filters = {"locationCountry": [WORKDAY_AU]}
+        learned = company["token"] not in WORKDAY_SITES
+        data = None
+        if learned:
+            data = search({}, 0)
+            if australian := _australian_filter(data.get("facets") or []):
+                filters, data = australian, None
+            elif int(data["total"]) > 1000:
+                raise ValueError("Too many jobs in other countries to read this Workday site")
+            else:
+                filters = {}  # Without a choice of country, an employer usually hires in only one.
         total = None
         while total is None or len(jobs) < total:
-            response = requests.run(_workday_page, client, "POST", api + "/jobs", headers={"Referer": site}, json={
-                "appliedFacets": {"locationCountry": [WORKDAY_AU]},
-                "offset": len(jobs), "limit": 20, "searchText": "",
-            })
-            data = response.json()
+            data = data or search(filters, len(jobs))
             if total is None:  # Subsequent pages may return zero for total.
                 total = int(data["total"])
             if total > 0 and not data["jobPostings"]:
@@ -200,18 +289,18 @@ def fetch_workday(company: dict[str, Any]) -> list[dict]:
                 if re.fullmatch(r"\d+ Locations?", location, re.I):
                     location = ""
                 jobs[path] = {
-                    "id": path, "url": site + path, "title": row["title"],
-                    "location": with_country(location.replace(" CBD Area", ""), "AU"),
-                    "posted": None, "desc": None,
+                    "id": path, "url": site.page + path, "title": row["title"], "posted": None, "desc": None,
+                    "location": name_places([location]) if learned else with_country(location.replace(" CBD Area", ""), "AU"),
                 }
+            data = None
     return list(jobs.values())
 
 
 def workday_detail(token: str, path: str) -> dict:
     if not path.startswith("/job/") or ".." in path.split("/") or any(c in path for c in "?#\\"):
         raise ValueError("Invalid Workday posting path")
-    _, api = workday_urls(token)
-    info = _workday_requests[token].run(fetch_board, api + path)["jobPostingInfo"]
+    site = workday_site(token)
+    info = _requests_to(site).run(fetch_board, site.api + path)["jobPostingInfo"]
     locations = [info.get("location"), *(info.get("additionalLocations") or [])]
     return {
         "desc": strip_html(info.get("jobDescription")),

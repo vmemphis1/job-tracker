@@ -7,7 +7,8 @@ from fastapi import APIRouter, HTTPException
 
 from app.database import db_session, employer_key, utc_now_iso
 from app.schemas import CompanyCreate, CompanyOut, CompanyUpdate, EmployerPreference, EmployerPreferenceUpdate
-from app.services.scanner import test_company_board
+from app.services.discovery import board_from_link
+from app.services.scanner import board_error, test_company_board
 
 router = APIRouter(prefix="/api/companies", tags=["companies"])
 
@@ -33,24 +34,29 @@ def update_preference(payload: EmployerPreferenceUpdate) -> None:
     key = employer_key(name)
     if not key:
         raise HTTPException(status_code=422, detail="Enter an employer name.")
+    board = payload.board and (payload.board.ats, payload.board.token.strip())
+    if payload.board_link.strip():
+        board = board_from_link(payload.board_link)
+        if not board:
+            raise HTTPException(
+                status_code=422,
+                detail="Enter a link to a job board on Greenhouse, Lever, Ashby, SmartRecruiters, Personio or Workday.",
+            )
     now = utc_now_iso()
     with db_session() as conn:
         # The board and preference change together, including when two requests overlap.
         conn.execute("BEGIN IMMEDIATE")
-        if payload.board:
-            board = payload.board
-            token = board.token.strip()
+        if board:
+            ats, token = board
             if not token or payload.preference != "favourite":
                 raise HTTPException(status_code=422, detail="Enter a board token for the favourite employer.")
-            existing = conn.execute(
-                "SELECT name FROM companies WHERE ats=? AND token=?", (board.ats, token)
-            ).fetchone()
+            existing = conn.execute("SELECT name FROM companies WHERE ats=? AND token=?", board).fetchone()
             if existing and employer_key(existing["name"]) != key:
                 raise HTTPException(status_code=409, detail="This job board belongs to another employer.")
             conn.execute(
                 """INSERT OR IGNORE INTO companies (name, ats, token, sector, created_at, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?)""",
-                (name, board.ats, token, board.sector.strip(), now, now),
+                (name, ats, token, payload.board.sector.strip() if payload.board else "", now, now),
             )
         if payload.preference:
             conn.execute(
@@ -111,7 +117,7 @@ def create_company(payload: CompanyCreate) -> CompanyOut:
                     payload.name.strip(),
                     payload.ats,
                     payload.token.strip(),
-                    payload.sector.strip() or "Product / tech",
+                    payload.sector.strip(),
                     1 if payload.enabled else 0,
                     now,
                     now,
@@ -141,7 +147,7 @@ def import_companies_json(items: list[CompanyCreate]) -> dict[str, int]:
                     c.name.strip(),
                     c.ats,
                     c.token.strip(),
-                    c.sector.strip() or "Product / tech",
+                    c.sector.strip(),
                     1 if c.enabled else 0,
                     now,
                     now,
@@ -199,7 +205,7 @@ def test_company(company_id: int) -> dict[str, Any]:
             )
         return {"ok": True, **res}
     except Exception as exc:  # noqa: BLE001
-        err_msg = repr(exc)[:240]
+        err_msg = board_error(company, exc)[:240]
         with db_session() as conn:
             conn.execute(
                 "UPDATE companies SET last_scanned_at=?, last_error=?, updated_at=? WHERE id=?",

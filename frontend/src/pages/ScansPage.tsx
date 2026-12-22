@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { SearchTerms } from "../components/SearchTerms";
 import { api } from "../api";
-import { EXPERIENCE_LABELS, makeScanFilters, type ScanSearchFields } from "../scanSearch";
+import { EXPERIENCE_LABELS, makeScanFilters, scanSearchFields, type ScanSearchFields } from "../scanSearch";
 import type { ScanRun, ScanStatus, ScheduleConfig } from "../types";
 
 interface Props {
@@ -50,11 +50,12 @@ export function ScansPage({ scanStatus, search, onSearchChange, refreshKey, onSc
     if (r.length > 0 && expandedId === null) setExpandedId(r[0].id);
   };
 
-  useEffect(() => {
-    load();
-  }, [refreshKey, scanStatus.is_running]);
+  const refresh = () => {
+    load().catch(() => setError("Could not load the scans."));
+  };
+  useEffect(refresh, [refreshKey, scanStatus.is_running]);
 
-  const handleRun = async () => {
+  const handleRun = async (fields = search) => {
     setError(null);
     setMsg(null);
     setStarting(true);
@@ -62,7 +63,7 @@ export function ScansPage({ scanStatus, search, onSearchChange, refreshKey, onSc
       await api.triggerScan({
         include_jobs: true,
         include_phd: false,
-        filters: makeScanFilters(search),
+        filters: makeScanFilters(fields),
         save_filters: true,
       });
       setExpandedId(null);
@@ -72,6 +73,13 @@ export function ScansPage({ scanStatus, search, onSearchChange, refreshKey, onSc
     } finally {
       setStarting(false);
     }
+  };
+
+  const includeUnclear = (filters: NonNullable<ScanRun["summary"]["filters"]>) => {
+    const experience = filters.experience === "default" ? "any" : filters.experience;
+    const fields = scanSearchFields({ ...filters, experience, include_unknown_experience: true });
+    onSearchChange(fields);
+    void handleRun(fields);
   };
 
   const handleSaveFilters = async () => {
@@ -91,10 +99,13 @@ export function ScansPage({ scanStatus, search, onSearchChange, refreshKey, onSc
   const handleSaveSchedule = async () => {
     if (!schedule) return;
     setSavingSchedule(true);
+    setError(null);
     setMsg(null);
     try {
       await api.updateSchedule({ ...schedule, include_jobs: true, include_phd: false });
       setMsg("Automatic scan schedule saved.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save the schedule.");
     } finally {
       setSavingSchedule(false);
     }
@@ -281,7 +292,7 @@ export function ScansPage({ scanStatus, search, onSearchChange, refreshKey, onSc
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
           <h2 className="text-sm font-semibold text-slate-900">Run History</h2>
           <button
-            onClick={load}
+            onClick={refresh}
             className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-900"
           >
             <RefreshCw className="h-3.5 w-3.5" /> Refresh
@@ -297,6 +308,8 @@ export function ScansPage({ scanStatus, search, onSearchChange, refreshKey, onSc
               const counts = run.summary?.counts;
               const applied = run.summary?.applied_matches ?? [];
               const errors = run.summary?.job_errors ?? [];
+              const aiErrors = run.summary?.ai_errors ?? [];
+              const selected = run.summary?.flagged_job_items ?? [];
               const searchDetails = filters ? [
                 filters.roles.join(" or "),
                 filters.experience !== "default" && filters.experience !== "any" && EXPERIENCE_LABELS[filters.experience],
@@ -333,15 +346,15 @@ export function ScansPage({ scanStatus, search, onSearchChange, refreshKey, onSc
                     </div>
                     <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 tabular-nums">
                       {counts && <span>Checked <strong>{counts.postings.toLocaleString()}</strong></span>}
-                      <span>Role &amp; location <strong>{run.total_scanned}</strong></span>
+                      <span>Role &amp; location <strong>{run.total_scanned.toLocaleString()}</strong></span>
                       {applied.length > 0 && <span>In Applications <strong>{applied.length}</strong></span>}
-                      <span className="text-blue-700">Selected <strong>{run.flagged_jobs}</strong></span>
+                      <span className="text-blue-700">Selected <strong>{run.flagged_jobs.toLocaleString()}</strong></span>
                       {run.error_count > 0 && (
                         <span className="text-amber-700">Errors: <strong>{run.error_count}</strong></span>
                       )}
                     </div>
                   </button>
-                  {isOpen && (
+                  {isOpen && run.status !== "running" && (
                     <div className="border-t border-slate-100 bg-slate-50/60 px-6 py-4 space-y-3 text-xs">
                       {searchDetails && <p className="text-slate-700">{searchDetails}</p>}
                       {run.summary?.exchange_rate_date && (
@@ -353,13 +366,27 @@ export function ScansPage({ scanStatus, search, onSearchChange, refreshKey, onSc
                       {counts && (
                         <div className="flex flex-wrap gap-x-5 gap-y-2 text-slate-600 tabular-nums">
                           <span>{run.summary.boards} boards checked</span>
-                          <span>{counts.seen} already seen</span>
-                          {!!counts.duplicates && <span>{counts.duplicates} duplicates</span>}
-                          {!!counts.summary_only && <span>{counts.summary_only} checked using listing summaries</span>}
-                          {!!counts.avoided && <span>{counts.avoided} avoided</span>}
-                          <span>{counts.experience} excluded by experience</span>
-                          <span>{counts.pay} excluded by pay</span>
-                          {counts.closed > 0 && <span>{counts.closed} closed</span>}
+                          <span>{counts.seen.toLocaleString()} already seen</span>
+                          {!!counts.duplicates && <span>{counts.duplicates.toLocaleString()} duplicates</span>}
+                          {!!counts.summary_only && <span>{counts.summary_only.toLocaleString()} checked without the full ad</span>}
+                          {!!counts.avoided && <span>{counts.avoided.toLocaleString()} avoided</span>}
+                          <span>{counts.experience.toLocaleString()} excluded by experience</span>
+                          <span>{counts.pay.toLocaleString()} excluded by pay</span>
+                          {counts.closed > 0 && <span>{counts.closed.toLocaleString()} closed</span>}
+                          {!!run.summary.ai_assessed && <span>{run.summary.ai_assessed} assessed with AI</span>}
+                        </div>
+                      )}
+                      {!!counts?.unclear && filters && !filters.include_unknown_experience && (
+                        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded border border-slate-200 bg-white px-3 py-2 text-sm">
+                          <span>
+                            {counts.unclear === 1
+                              ? "1 job was left out because its ad does not say how much experience it needs."
+                              : `${counts.unclear.toLocaleString()} jobs were left out because their ads do not say how much experience they need.`}
+                          </span>
+                          <button type="button" className="link disabled:opacity-50" disabled={scanStatus.is_running || starting}
+                            onClick={() => includeUnclear(filters)}>
+                            <Play size={13} aria-hidden="true" /> Scan again and include them
+                          </button>
                         </div>
                       )}
                       {!!run.summary?.sources?.length && (
@@ -402,14 +429,22 @@ export function ScansPage({ scanStatus, search, onSearchChange, refreshKey, onSc
                           ))}
                         </details>
                       )}
+                      {aiErrors.length > 0 && (
+                        <details className="text-amber-800">
+                          <summary className="cursor-pointer font-semibold">AI errors ({aiErrors.length})</summary>
+                          {aiErrors.map((message, index) => (
+                            <p key={index} className="mt-2 break-words">{message}</p>
+                          ))}
+                        </details>
+                      )}
                       {!counts && run.status === "completed" && run.total_scanned > 0 && run.new_seen === 0 && run.flagged_jobs === 0 && (
                         <p className="text-slate-600">Every match was already in the seen postings cache or saved as a job.</p>
                       )}
-                      {run.summary?.flagged_job_items && run.summary.flagged_job_items.length > 0 && (
+                      {selected.length > 0 && (
                         <div>
                           <div className="font-semibold text-slate-700 mb-1.5">Selected roles</div>
                           <div className="space-y-1">
-                            {run.summary.flagged_job_items.slice(0, visibleRoles).map((f, idx) => (
+                            {selected.slice(0, visibleRoles).map((f, idx) => (
                               <div key={idx} className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-1.5 border border-slate-200/70">
                                 <div className="flex items-center gap-2 min-w-0">
                                   <span className="font-semibold text-slate-900">{f.company}:</span>
@@ -424,8 +459,10 @@ export function ScansPage({ scanStatus, search, onSearchChange, refreshKey, onSc
                                 )}
                               </div>
                             ))}
-                            {run.summary.flagged_job_items.length > visibleRoles && (
+                            {selected.length > visibleRoles ? (
                               <button className="link" onClick={() => setVisibleRoles((n) => n + 20)}>Show more roles</button>
+                            ) : run.flagged_jobs > selected.length && (
+                              <p>These are the first {selected.length} of {run.flagged_jobs.toLocaleString()} roles. New Finds and Job Listings have the rest.</p>
                             )}
                           </div>
                         </div>

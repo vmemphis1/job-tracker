@@ -206,7 +206,7 @@ def test_verification_is_restricted_and_requires_exact_posting(monkeypatch):
     assert not scanner.verified_boards([dict(company="Team", link=link+"4")], set())
     assert not scanner.verified_boards([dict(company="Team", link=link)], {("lever", "team")})
     assert scanner.verified_boards([dict(company="Team", link=link)], set()) == [
-        dict(name="Team", ats="lever", token="team")]
+        (dict(name="Team", ats="lever", token="team"), [posting()])]
 
 
 def test_feed_routing_discovery_and_partial_snapshots(tmp_path, monkeypatch):

@@ -13,8 +13,8 @@ from app.job_locations import parse_job_locations
 from app.schemas import ProgramFilters, ScanFilters, SearchScope, WatchlistSuggestion
 from app.services.program_matching import location_match, match_kind
 from app.services import discovery, program_directories as directories, programs
+from app.services.job_titles import role_phrase
 from app.services.programs import Program, Window
-from app.services.scan_search import role_phrase
 from app.services.scanner import CompiledScanFilters, FETCHERS, ScanDetails, detail_request
 
 _lock = threading.Lock()

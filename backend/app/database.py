@@ -151,7 +151,7 @@ CREATE TABLE IF NOT EXISTS companies (
     name TEXT NOT NULL,
     ats TEXT NOT NULL,
     token TEXT NOT NULL,
-    sector TEXT NOT NULL DEFAULT 'Product / tech',
+    sector TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     last_scanned_at TEXT,
     last_job_count INTEGER,
@@ -172,6 +172,12 @@ CREATE TABLE IF NOT EXISTS seen_keys (
     key TEXT NOT NULL,
     first_seen_date TEXT NOT NULL,
     PRIMARY KEY (kind, key)
+);
+
+CREATE TABLE IF NOT EXISTS job_details (
+    key TEXT PRIMARY KEY,
+    detail_json TEXT NOT NULL,
+    fetched_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS scan_runs (
@@ -243,7 +249,7 @@ def init_db(db_path: Path | None = None, seed_companies: bool = True) -> None:
                     VALUES (?, ?, ?, ?, 1, ?, ?)
                     """,
                     [
-                        (c["name"], c["ats"], c["token"], c.get("sector", "Product / tech"), now, now)
+                        (c["name"], c["ats"], c["token"], c.get("sector", ""), now, now)
                         for c in companies if c.get("version", 1) > version
                     ],
                 )
@@ -306,10 +312,16 @@ def _restrict_to_owner(path: Path) -> None:
             pass
 
 
+# Model names that Settings used to fill in. Their providers have retired them or are about to.
+OLD_MODELS = {("openai", "gpt-4o-mini"), ("anthropic", "claude-3-5-haiku-latest"), ("gemini", "gemini-2.5-flash")}
+
+
 def load_llm_config(conn: sqlite3.Connection) -> LlmConfig:
     """The AI settings including the key, for server-side use only. Never return this from the API."""
     raw = load_setting(conn, "llm_config")
     config = LlmConfig.model_validate(raw) if raw else default_llm_config()
+    if (config.provider, config.model) in OLD_MODELS and not config.base_url:
+        config = config.model_copy(update={"model": ""})
     stored_key = secret_store.get_key()
     if stored_key is None:
         return config  # No keychain: the key lives in the database.

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import concurrent.futures as cf
-import html
 import re
 import threading
 import urllib.parse
+from collections import Counter, defaultdict
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -14,35 +14,25 @@ import httpx
 from app.database import employer_key, local_today_iso
 from app.job_locations import parse_job_locations, with_country
 from app.schemas import ScanFilters
-from app.services.board_http import DisallowedHostError, _check_destination, fetch_board, strip_html
-from app.services.employer_boards import (
-    fetch_amazon, fetch_atlassian, fetch_virgin, fetch_workday, virgin_description, workday_detail,
+from app.services.board_http import (
+    DisallowedHostError, IncompleteResults, _check_destination, ad_text, fetch_board, in_parallel, strip_html,
 )
+from app.services.employer_boards import (
+    SiteBusy, fetch_amazon, fetch_atlassian, fetch_virgin, fetch_workday, requisition, virgin_description, workday_detail,
+    workday_reference,
+)
+from app.services.detail_cache import DetailCache
 from app.services.discovery import board_reference
 from app.services.exchange_rates import ScanRates
+from app.services.experience import (
+    EARLY, PROGRAM_TITLE, experience_level, level_from_title, suits, years_required,
+)
 from app.services.job_details import detail_url, fetch_page_description
-from app.services.occupations import expand_roles
-from app.services.scan_search import (
-    PROGRAM_TITLE,
-    SENIOR_TITLE,
-    annual_pay_ranges,
-    matches_location,
-    matching_experience,
-    role_phrase,
-    search_phrase,
-    title_phrases,
-)
+from app.services.job_titles import RoleMatcher, role_phrase
+from app.services.occupations import expand_roles, industry_professions, infer_track, profession
+from app.services.scan_search import annual_pay_ranges, matches_location, search_phrase
+from app.services.site_queue import SiteQueue
 
-
-RE_YEARS = re.compile(
-    r"\b(\d{1,2})\s*\+?\s*(?:(?:[-–—]|to)\s*\d{1,2}\s*\+?\s*)?(?:years?|yrs?)\b[’']?s?", re.I,
-)
-RE_YEARS_AFTER = re.compile(
-    r"^\+?\s*(of\s+)?([\w/&-]+\s+){0,3}?(experience|building|working|developing|designing|"
-    r"shipping|writing|programming|coding|engineering|professional|industry|hands-on|"
-    r"in\b|with\b|as\b|at\b)",
-    re.I,
-)
 
 def iso_date(ts: Any) -> str | None:
     if ts in (None, ""):
@@ -70,8 +60,29 @@ def seg(value: Any) -> str:
 
 
 # ------------------------------------------------------------------ ATS Fetchers
+def fetch_from_region(host: str, european_host: str, path: str) -> Any:
+    """Some employers are only on a provider's European server. The main one answers that it does not know them."""
+    try:
+        return fetch_board(f"https://{host}{path}")
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 404:
+            raise
+        try:
+            return fetch_board(f"https://{european_host}{path}")
+        except Exception:  # noqa: BLE001
+            raise exc from None
+
+
+def fetch_greenhouse_api(path: str) -> Any:
+    return fetch_from_region("boards-api.greenhouse.io", "boards-api.eu.greenhouse.io", path)
+
+
+def fetch_lever_api(path: str) -> Any:
+    return fetch_from_region("api.lever.co", "api.eu.lever.co", path)
+
+
 def fetch_greenhouse(company: dict[str, Any]) -> list[dict[str, Any]]:
-    data = fetch_board(f"https://boards-api.greenhouse.io/v1/boards/{seg(company['token'])}/jobs?content=true")
+    data = fetch_greenhouse_api(f"/v1/boards/{seg(company['token'])}/jobs?content=true")
     out = []
     for j in data["jobs"]:
         out.append({
@@ -83,7 +94,7 @@ def fetch_greenhouse(company: dict[str, Any]) -> list[dict[str, Any]]:
             "posted": iso_date(j.get("first_published") or j.get("updated_at")),
             "team": " ".join(d.get("name") or "" for d in j.get("departments") or []),
             "comp": "",
-            "desc": strip_html(html.unescape(j.get("content") or "")),
+            "markup": j.get("content") or "",
         })
     return out
 
@@ -96,7 +107,7 @@ def lever_description(job: dict) -> str:
 
 
 def fetch_lever(company: dict[str, Any]) -> list[dict[str, Any]]:
-    data = fetch_board(f"https://api.lever.co/v0/postings/{seg(company['token'])}?mode=json")
+    data = fetch_lever_api(f"/v0/postings/{seg(company['token'])}?mode=json")
     out = []
     for j in data:
         cat = j.get("categories") or {}
@@ -146,32 +157,35 @@ def fetch_ashby(company: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def fetch_smartrecruiters(company: dict[str, Any]) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    offset = 0
-    while True:
-        data = fetch_board(
-            f"https://api.smartrecruiters.com/v1/companies/{seg(company['token'])}/postings?limit=100&offset={offset}"
-        )
-        for j in data["content"]:
-            loc = j.get("location") or {}
-            loc_str = ", ".join(x for x in [loc.get("city"), loc.get("region"), loc.get("country")] if x)
-            out.append({
-                "id": str(j["id"]),
-                "title": (j.get("name") or "").strip(),
-                "location": loc_str,
-                "url": f"https://jobs.smartrecruiters.com/{seg(company['token'])}/{j['id']}",
-                "posted": iso_date(j.get("releasedDate")),
-                "team": (j.get("department") or {}).get("label", "") or "",
-                "experience_label": (j.get("experienceLevel") or {}).get("label", "") or "",
-                "comp": "",
-                "desc": None,
-            })
-        offset += len(data["content"])
-        if offset >= data["totalFound"]:
-            break
-        if not data["content"] or offset > 20000:
-            raise ValueError("Incomplete SmartRecruiters results")
-    return out
+    token = seg(company["token"])
+
+    def page(offset: int) -> dict[str, Any]:
+        return fetch_board(f"https://api.smartrecruiters.com/v1/companies/{token}/postings?limit=100&offset={offset}")
+
+    first = page(0)
+    total, step = first["totalFound"], len(first["content"])
+    rows = list(first["content"])
+    if total > 20000 or (total and not step):
+        raise ValueError("Incomplete SmartRecruiters results")
+    if step < total:
+        for data in in_parallel(page, range(step, total, step)):
+            rows.extend(data["content"])
+    if len(rows) < total:
+        raise ValueError("Incomplete SmartRecruiters results")
+    return [
+        {
+            "id": str(j["id"]),
+            "title": (j.get("name") or "").strip(),
+            "location": ", ".join(filter(None, ((j.get("location") or {}).get(k) for k in ("city", "region", "country")))),
+            "url": f"https://jobs.smartrecruiters.com/{token}/{j['id']}",
+            "posted": iso_date(j.get("releasedDate")),
+            "team": (j.get("department") or {}).get("label", "") or "",
+            "experience_label": (j.get("experienceLevel") or {}).get("label", "") or "",
+            "comp": "",
+            "desc": None,
+        }
+        for j in {j["id"]: j for j in rows}.values()
+    ]
 
 
 def fetch_personio(company: dict[str, Any]) -> list[dict[str, Any]]:
@@ -224,21 +238,14 @@ def fetch_description(company: dict[str, Any], job_id: str) -> str:
     ats = company["ats"]
     token = company["token"]
     if ats == "greenhouse":
-        path = f"/v1/boards/{seg(token)}/jobs/{seg(job_id)}"
-        try:
-            data = fetch_board("https://boards-api.greenhouse.io" + path)
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code != 404:
-                raise
-            data = fetch_board("https://boards-api.eu.greenhouse.io" + path)
-        return strip_html(html.unescape(data.get("content") or ""))
+        data = fetch_greenhouse_api(f"/v1/boards/{seg(token)}/jobs/{seg(job_id)}")
+        return ad_text({"markup": data.get("content") or ""})
     if ats == "smartrecruiters":
         data = fetch_board(f"https://api.smartrecruiters.com/v1/companies/{seg(token)}/postings/{seg(job_id)}")
         sections = (data.get("jobAd") or {}).get("sections") or {}
         return " ".join(strip_html((v or {}).get("text", "")) for v in sections.values()).strip()
     if ats == "lever":
-        data = fetch_board(f"https://api.lever.co/v0/postings/{seg(token)}/{seg(job_id)}")
-        return lever_description(data)
+        return lever_description(fetch_lever_api(f"/v0/postings/{seg(token)}/{seg(job_id)}"))
     if ats == "ashby":
         data = fetch_board(f"https://api.ashbyhq.com/posting-api/job-board/{seg(token)}")
         for job in data["jobs"]:
@@ -257,34 +264,11 @@ def test_company_board(company: dict[str, Any]) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------ Rules Engine
-def years_required(desc: str | None) -> int | None:
-    if not desc:
-        return None
-    best: int | None = None
-    numbers = "zero one two three four five six seven eight nine ten".split()
-    desc = re.sub(
-        r"\b(" + "|".join(numbers) + r")\b(?=\s*\+?\s*years?)",
-        lambda match: str(numbers.index(match.group().lower())), desc, flags=re.I,
-    )
-    for m in RE_YEARS.finditer(desc):
-        tail = desc[m.end(): m.end() + 60]
-        if re.match(r"^\s*ago\b", tail, re.I):
-            continue
-        before = desc[max(0, m.start() - 50):m.start()]
-        if re.search(r"\b(?:last|past|within|over the|during the|more than a)\s*$", before, re.I):
-            continue
-        if re.search(r"(preferred|desirable|bonus|optional|nice to have|up to|at most|less than|maximum|no more than)[\s:,-]*$", before, re.I):
-            continue
-        if re.search(r"\b(preferred|optional|desirable|a plus|not required|nice to have|bonus)\b", re.split(r"[.;\n]", tail)[0], re.I):
-            continue
-        if re.search(r"\b(?:degree|university|study|education|business|school|college)\b", tail[:30], re.I) and "experience" not in tail[:30].lower():
-            continue
-        if not RE_YEARS_AFTER.match(tail) and not re.search(r"experience.{0,16}$", before, re.I):
-            continue
-        n = int(m.group(1))
-        if 0 <= n <= 20:
-            best = n if best is None else min(best, n)
-    return best
+LEVELS = {"experienced": "Experienced", "internship": "Internship"}
+WHY_FITS = {
+    "graduate": "Open to graduates", "entry": "Early-career role", "beginner": "Often a first job",
+    "internship": "Internship", "experienced": "Experienced role", "unstated": "No experience level stated",
+}
 
 
 class CompiledScanFilters:
@@ -292,11 +276,12 @@ class CompiledScanFilters:
         self.filters = filters
         self.rates = ScanRates()
         self.title_terms = title_query.casefold().split()
-        self.role_phrases = {
-            phrase for role in expand_roles(filters.roles, filters.include_related_titles) if search_phrase(role)
-            for phrase in (role_phrase(role), f" {search_phrase(role)} ")
-        }
+        self.matcher = RoleMatcher(filters.roles, expand_roles(filters.roles, filters.include_related_titles))
+        self.professions = industry_professions(filters.roles)
         self.locations = [query for term in filters.location.split(";") if (query := term.strip())]
+        # Only these filters depend on what the full ad says.
+        self.reads_ads = filters.experience != "any" or filters.min_annual_pay is not None
+        self._places: dict[str, bool] = {}
 
     def matches_role(self, job: dict[str, Any]) -> bool:
         title = job.get("title", "")
@@ -304,20 +289,36 @@ class CompiledScanFilters:
             return False
         if not self.filters.roles:
             return True
-        variants = title_phrases(title)
-        if any(phrase in variant for variant in variants for phrase in self.role_phrases):
+        if self.matcher.matches(title) or (self.professions and profession(title) in self.professions):
             return True
         # Rotational programs often list their individual streams only in the ad.
         if PROGRAM_TITLE.search(title):
-            streams = role_phrase(f"{job.get('team') or ''} {job.get('desc') or ''}")
-            return any(phrase in streams for phrase in self.role_phrases)
+            streams = role_phrase(f"{job.get('team') or ''} {ad_text(job)}")
+            return any(phrase in streams for phrase in self.matcher.phrases)
         return False
 
     def matches_place(self, location: str) -> bool:
-        return not self.locations or any(matches_location(location, query) for query in self.locations)
+        if not self.locations:
+            return True
+        # Boards repeat the same few places for hundreds of jobs.
+        if location not in self._places:
+            self._places[location] = any(matches_location(location, query, broad=True) for query in self.locations)
+        return self._places[location]
 
     def matches_posting(self, job: dict[str, Any]) -> bool:
         return self.matches_role(job) and self.matches_place(job.get("location", ""))
+
+    @staticmethod
+    def experience_label(item: dict[str, Any]) -> str:
+        label = item.get("experience_label") or ""
+        if (item.get("team") or "").casefold() in {"graduates", "graduate program", "new grads"}:
+            label += " graduate"
+        return label
+
+    def title_rules_out(self, item: dict[str, Any]) -> bool:
+        """A senior title settles an entry level search, so there is no need to download the full ad."""
+        level = level_from_title(item["title"], self.experience_label(item))
+        return level is not None and not suits(self.filters.experience, level, item["title"])
 
     def assess_posting(self, item: dict[str, Any], desc: str) -> dict[str, Any] | None:
         outcome = self.screen(item, desc)
@@ -327,13 +328,9 @@ class CompiledScanFilters:
         title = item["title"]
         sector = item.get("sector", "")
         yrs = years_required(desc.partition(" Preferred qualifications:")[0] if item.get("ats") == "amazon" else desc)
-        senior = bool(SENIOR_TITLE.search(title))
-        label = item.get("experience_label") or ""
-        if (item.get("team") or "").casefold() in {"graduates", "graduate program", "new grads"}:
-            label += " graduate"
-        if not matching_experience(self.filters.experience, title, desc, yrs, senior,
-                                   self.filters.include_unknown_experience, label):
-            return "experience"
+        level = experience_level(title, desc, yrs, self.experience_label(item))
+        if not suits(self.filters.experience, level, title, self.filters.include_unknown_experience):
+            return "unclear" if level == "unstated" else "experience"
 
         pay = item.get("comp") or ""
         if not pay and self.filters.min_annual_pay is None:
@@ -358,52 +355,25 @@ class CompiledScanFilters:
                     return "pay"
                 pay = pay or label
 
-        early = matching_experience("entry_level", title, desc, yrs, senior, label=label)
-        level = "Early-career" if early else "Open level"
-        score = (2 if early else 0) + (1 if yrs is not None and yrs <= 1 else 0) - (1 if yrs == 2 else 0)
-        priority = "A" if score >= 3 else "B" if score >= 2 else "C"
-        why_parts = [
-            "Early-career signals" if early else "Experienced title" if senior else "Open level",
-            f"{sector} employer" if sector else "Tracked employer",
-            "no minimum years stated" if yrs is None else f"asks {yrs}+ years",
-        ]
+        early = level in EARLY
+        if self.filters.experience == "experienced":
+            score = 2 * (level == "experienced") + (yrs is not None)
+        else:
+            score = 2 * early + (yrs is not None and yrs <= 1) - (yrs == 2)
+        asks = (
+            "No minimum years of experience stated" if yrs is None else
+            "Asks for less than a year of experience" if yrs == 0 else
+            f"Asks for {yrs} year{'s' if yrs > 1 else ''} of experience"
+        )
         return {
-            "priority": priority,
-            "level": level,
-            "why_fits": "; ".join(why_parts) + ".",
-            "watch_outs": f"Asks {yrs}+ years' experience." if yrs else "",
+            "priority": "A" if score >= 3 else "B" if score >= 2 else "C",
+            "level": "Early-career" if early else LEVELS.get(level, "Open level"),
+            "why_fits": ". ".join(filter(None, [WHY_FITS[level], asks, sector and f"{sector} employer"])) + ".",
+            "watch_outs": f"Asks for {yrs}+ years of experience." if yrs else "",
             "years_required": yrs,
             "pay": pay or "Not stated",
             "track": infer_track(title, sector),
         }
-
-
-def infer_track(title: str, sector: str = "") -> str:
-    for track, pattern in (
-        ("Nursing", r"nurs(?:e|es|ing)|rn"), ("Education", r"teach(?:er|ing)|educator"),
-        ("Legal", r"law|lawyer|solicitor|legal|paralegal"), ("Marketing", r"marketing|brand|social media"),
-        ("Engineering", r"(?:civil|structural|chemical|mechanical|electrical|environmental) engineer(?:ing)?"),
-        ("Healthcare", r"pharmacist|physiotherapist|medical|midwife|psychologist"),
-        ("Finance", r"accountant|accounting|finance|financial analyst"),
-    ):
-        if re.search(rf"\b(?:{pattern})\b", title, re.I):
-            return track
-    combined = f"{title} {sector}".lower()
-    if any(k in combined for k in ("eval", "safety", "alignment")):
-        return "AI Safety & Evals"
-    if any(k in combined for k in ("quant", "trading", "trader")):
-        return "Quant & Finance"
-    if any(k in combined for k in ("defence", "defense", "clearance", "forward deployed")):
-        return "Defence & Intel"
-    if any(k in combined for k in ("machine learning", " ml ", "ai ", "llm", "deep learning", "research scientist", "applied scientist")):
-        return "AI / ML"
-    if any(k in combined for k in ("data scien", "data engineer", "analytics", "data analyst")):
-        return "Data"
-    if "product" in combined:
-        return "Product"
-    if "security" in combined:
-        return "Security"
-    return "Software" if "software" in combined or "developer" in combined else "Other"
 
 
 class ApplicationIndex:
@@ -458,12 +428,14 @@ class PostingIndex:
 
     @staticmethod
     def link_key(row):
-        reference = board_reference(row["link"])
-        if reference:
+        if not row["link"]:
+            return None
+        if reference := board_reference(row["link"]):
             return reference
-        if row["link"]:
-            return employer_key(row["company"]), ApplicationIndex.link(row["link"])
-        return None
+        if reference := workday_reference(row["link"]):
+            # An employer can list one job on several of its Workday sites.
+            return reference[0].partition(".")[0], reference[1]
+        return employer_key(row["company"]), ApplicationIndex.link(row["link"])
 
     def add(self, row):
         if key := self.link_key(row):
@@ -489,28 +461,86 @@ class PostingIndex:
         return False
 
 
-def verified_boards(postings, registered, limit=5):
-    """Ensure the provider actually lists the referenced job before learning its board."""
-    candidates = {}
-    for job in postings:
-        ref = board_reference(job["link"])
-        if not ref or ref[:2] in registered or not job["company"] or job["company"].endswith(("...", "…")):
-            continue
-        candidates.setdefault(ref[:2], (job["company"], set()))[1].add(ref[2])
+def in_australia(location: str) -> bool:
+    return any(place.country == "Australia" for place in parse_job_locations(location))
 
-    def verify(pair):
-        (ats, token), (company, ids) = pair
+
+def employer_board(link: str, location: str) -> tuple[str, str, str] | None:
+    """The employer's own board behind a directory ad, with a way to recognise the job on it."""
+    if reference := board_reference(link):
+        return reference
+    # Workday boards are only read for jobs in Australia.
+    if in_australia(location) and (reference := workday_reference(link)):
+        return "workday", *reference
+    return None
+
+
+# Workday answers slowly and limits its visitors. Its job lists are used again for a short while, which covers
+# trying out different searches, and only a few of its employers are added at a time.
+WORKDAY_LISTS = timedelta(hours=2)
+NEW_WORKDAY_BOARDS = 5
+
+
+def read_listing(board: dict[str, Any], cache: DetailCache | None = None) -> list[dict[str, Any]]:
+    """Every job on an employer's own board."""
+    request = "listing", board["ats"], board["token"]
+    keep = cache is not None and board["ats"] == "workday"
+    if keep and (saved := cache.get(request, WORKDAY_LISTS)):
+        return saved["jobs"]
+    jobs = FETCHERS[board["ats"]](board)
+    if keep:
+        cache.add(request, {"jobs": jobs})
+    return jobs
+
+
+def temporary(exc: Exception) -> bool:
+    """Whether the same request could well succeed later."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code == 429 or exc.response.status_code >= 500
+    return isinstance(exc, (httpx.TransportError, SiteBusy))
+
+
+def verified_boards(postings, registered, limit=15, cache: DetailCache | None = None) -> list[tuple[dict, list[dict]]]:
+    """Find the employers' own boards behind directory ads. Learn one only if it really lists the job that led to it."""
+    registered = {(ats, token.casefold()) for ats, token in registered}
+    candidates: dict[tuple, dict[str, Any]] = {}
+    for job in postings:
+        ref = employer_board(job["link"], job.get("location", ""))
+        if not ref or (ref[0], ref[1].casefold()) in registered or not job["company"] or job["company"].endswith(("...", "…")):
+            continue
+        found = candidates.setdefault((ref[0], ref[1].casefold()), {
+            "board": {"ats": ref[0], "token": ref[1], "name": job["company"]}, "jobs": set(), "matches": 0,
+        })
+        found["jobs"].add(ref[2])
+        found["matches"] += job.get("matching", True)
+
+    def check_key(board: dict) -> tuple[str, str, str]:
+        return "unlisted", board["ats"], board["token"]
+
+    # Employers with the most matching ads come first. One that failed its check is left alone for a few days.
+    chosen: list[dict[str, Any]] = []
+    room = {"workday": NEW_WORKDAY_BOARDS}
+    for found in sorted(candidates.values(), key=lambda found: -found["matches"]):
+        ats = found["board"]["ats"]
+        if room.get(ats, limit) and len(chosen) < limit and not (cache and cache.has(check_key(found["board"]))):
+            chosen.append(found)
+            room[ats] = room.get(ats, limit) - 1
+
+    def verify(found: dict[str, Any]) -> tuple[dict, list[dict]] | None:
+        board = found["board"]
         try:
-            jobs = FETCHERS[ats]({"ats": ats, "token": token, "name": company})
-            if any(str(j["id"]) in ids for j in jobs):
-                return {"ats": ats, "token": token, "name": company}
-        except Exception:
-            # The discovery result is still useful if validation is temporarily unavailable.
-            pass
+            jobs = read_listing(board, cache)
+        except Exception as exc:  # noqa: BLE001
+            if temporary(exc):
+                return None
+            jobs = []
+        if any((requisition(job["id"]) if board["ats"] == "workday" else str(job["id"])) in found["jobs"] for job in jobs):
+            return board, jobs
+        if cache:
+            cache.add(check_key(board), {"unlisted": True})
         return None
 
-    with cf.ThreadPoolExecutor(max_workers=3) as pool:
-        return [board for board in pool.map(verify, list(candidates.items())[:limit]) if board]
+    return [found for found in in_parallel(verify, chosen, workers=8) if found]
 
 
 def detail_request(ats: str, token: str, job: dict, reference) -> tuple | None:
@@ -522,7 +552,7 @@ def detail_request(ats: str, token: str, job: dict, reference) -> tuple | None:
             return reference
     elif ats == "workday" or (ats == "virgin" and job.get("needs_detail")):
         return ats, token, job["id"]
-    elif job.get("desc") and not job.get("needs_detail"):
+    elif (job.get("desc") or job.get("markup")) and not job.get("needs_detail"):
         return None
     elif ats in ("greenhouse", "lever", "smartrecruiters"):
         return ats, token, job["id"]
@@ -534,74 +564,133 @@ def detail_request(ats: str, token: str, job: dict, reference) -> tuple | None:
     return None
 
 
-class ScanDetails:
-    """Share a request between duplicate advertisements and respect per-site throttling."""
+SITE_LIMITS = {"workday": 1, "page": 4}
 
-    def __init__(self):
+
+def request_site(request: tuple | None) -> tuple[tuple[str, str], int]:
+    """The site that a detail request goes to, and how many of them it should receive at once."""
+    if not request:
+        return ("", ""), 2
+    ats, token, _ = request
+    return (ats, token if ats in ("workday", "page") else ""), SITE_LIMITS.get(ats, 6)
+
+
+class ScanDetails:
+    """Share a request between duplicate advertisements and stop asking a site that has had enough."""
+
+    # How many ads to download when the search does not depend on them, in total and from the slowest sites.
+    EXTRA_ADS = 400
+    EXTRA_ADS_IN_TURN = 40
+
+    def __init__(self, cache: DetailCache | None = None):
         self.lock = threading.Lock()
-        self.requests = {}
-        self.limits = {}
-        self.unavailable = {}
+        self.requests: dict[tuple, cf.Future] = {}
+        self.unavailable: dict[tuple[str, str], str] = {}
+        self.cache = cache
+        self.extra: Counter = Counter()
+
+    def spare(self, request: tuple) -> bool:
+        """Whether this scan can still download an ad that the search does not depend on."""
+        site, at_once = request_site(request)
+        with self.lock:
+            if request in self.requests or (self.cache and self.cache.has(request)):
+                return True
+            if self.extra.total() >= self.EXTRA_ADS or self.extra[site] >= self.EXTRA_ADS_IN_TURN * at_once:
+                return False
+            self.extra[site] += 1
+            return True
 
     def load(self, request: tuple) -> tuple[dict, str | None]:
-        ats, token, job_id = request
-        site = (ats, token if ats in ("workday", "page") else "")
         with self.lock:
-            pending = self.requests.get(request)
-            if pending is None:
-                self.requests[request] = cf.Future()
-            if site not in self.limits:
-                self.limits[site] = threading.Semaphore(1 if ats == "workday" else 3)
-        if pending is not None:
-            return pending.result()
+            answer = self.requests.get(request)
+            first = answer is None
+            if first:
+                answer = self.requests[request] = cf.Future()
+        if first:
+            try:
+                answer.set_result(self._read(request))
+            except Exception as exc:  # noqa: BLE001
+                answer.set_exception(exc)  # Another copy of this ad may be waiting for the answer.
+        return answer.result()
 
-        with self.limits[site]:
-            error = self.unavailable.get(site)
-            detail = {}
-            if not error:
-                try:
-                    if ats == "workday":
-                        detail = workday_detail(token, job_id)
-                    elif ats == "virgin":
-                        detail = {"desc": virgin_description(job_id)}
-                    elif ats == "page":
-                        detail = {"desc": fetch_page_description(job_id)}
-                    else:
-                        detail = {"desc": fetch_description({"ats": ats, "token": token}, job_id)}
-                    if not detail.get("desc") and not detail.get("closed"):
-                        error = "No full description returned"
-                except httpx.HTTPStatusError as exc:
-                    status = exc.response.status_code
-                    error = f"Full description unavailable (HTTP {status})"
-                    if status == 429 or (status == 403 and ats == "page"):
-                        self.unavailable[site] = error
-                    if status == 410:
-                        detail = {"closed": True}
-                except Exception as exc:
-                    # Provider format changes or outages must not discard other results.
-                    error = f"Full description unavailable ({type(exc).__name__})"
-        self.requests[request].set_result((detail, error))
+    def _read(self, request: tuple) -> tuple[dict, str | None]:
+        if self.cache and (saved := self.cache.get(request)):
+            return saved, None
+        detail, error = self._download(request)
+        if self.cache and detail.get("desc") and not detail.get("closed"):
+            self.cache.add(request, detail)
+        return detail, error
+
+    def _download(self, request: tuple) -> tuple[dict, str | None]:
+        ats, token, job_id = request
+        site, _ = request_site(request)
+        if site in self.unavailable:
+            return {}, self.unavailable[site]
+        error = None
+        detail = {}
+        try:
+            if ats == "workday":
+                detail = workday_detail(token, job_id)
+            elif ats == "virgin":
+                detail = {"desc": virgin_description(job_id)}
+            elif ats == "page":
+                detail = {"desc": fetch_page_description(job_id)}
+            else:
+                detail = {"desc": fetch_description({"ats": ats, "token": token}, job_id)}
+            if not detail.get("desc") and not detail.get("closed"):
+                error = "No full description returned"
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            error = f"Full description unavailable (HTTP {status})"
+            if status == 429 or (status == 403 and ats == "page"):
+                self.unavailable[site] = error
+            if status == 410:
+                detail = {"closed": True}
+        except Exception as exc:
+            # Provider format changes or outages must not discard other results.
+            error = f"Full description unavailable ({type(exc).__name__})"
         return detail, error
 
 
-def fetch_saved_description(key: str, link: str) -> str:
-    """Use the scan's provider rules for a saved ad with incomplete text."""
+def ad_details(key: str, ad: dict[str, Any]) -> dict[str, Any]:
+    """What an ad says, whatever the search asked for."""
+    facts = CompiledScanFilters(ScanFilters()).screen(ad, ad_text(ad))
+    return {
+        "key": key, "description": ad_text(ad), "pay": facts["pay"], "years": facts["years_required"],
+        "level": facts["level"], "closes": ad.get("closes"),
+    }
+
+
+def fetch_saved_ad(key: str, link: str, title: str, location: str) -> dict[str, Any] | None:
+    """Read the full ad of a job that was saved with a summary, the way a scan does."""
     parts = key.split(":", 2)
     if len(parts) != 3 or (parts[0] != "feed" and parts[0] not in FETCHERS):
-        return ""
+        return None
     ats, token, job_id = parts
-    job = {"id": job_id, "url": link, "needs_detail": True}
+    job = {"id": job_id, "url": link, "title": title, "location": location, "ats": ats, "needs_detail": True}
     request = detail_request(ats, token, job, board_reference(link) if ats == "feed" else None)
-    if not request:
-        return ""
-    detail, _ = ScanDetails().load(request)
-    return detail.get("desc") or ""
+    detail = ScanDetails().load(request)[0] if request else {}
+    return ad_details(key, job | detail) if detail.get("desc") else None
+
+
+def board_error(company: dict[str, Any], exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        if exc.response.status_code == 429 and company["ats"] == "workday":
+            return "Workday rate limit (HTTP 429). Board check deferred until a later scan."
+        return f"Board unavailable (HTTP {exc.response.status_code})"
+    if isinstance(exc, httpx.TimeoutException):
+        return "The site took too long to respond"
+    if isinstance(exc, httpx.TransportError):
+        return "The site could not be reached"
+    if isinstance(exc, (DisallowedHostError, SiteBusy)) or type(exc) is ValueError:
+        return str(exc)
+    return f"The job list could not be read ({type(exc).__name__})"
 
 
 def scan_job_boards(
     companies: list[dict[str, Any]],
     known_keys: set[str],
-    workers: int = 16,
+    workers: int = 32,
     mark_seen_only: bool = False,
     title_query: str = "",
     review_keys: set[str] | None = None,
@@ -610,253 +699,316 @@ def scan_job_boards(
     saved_jobs: list[dict[str, Any]] | None = None,
     preferences: dict[str, str] | None = None,
     progress: Callable[[str, int, int], None] | None = None,
+    registered: set[tuple[str, str]] | None = None,
+    cache: DetailCache | None = None,
 ) -> dict[str, Any]:
+    """Read every board and review the matching jobs.
+
+    A job is reviewed as soon as its board has been read. An ad from a directory first
+    waits for the employer's own board, which knows whether the job is still open.
+    Pass the registered boards to learn new ones and scan them straight away.
+    """
     compiled = CompiledScanFilters(filters or ScanFilters(), title_query)
-    enabled_companies = sorted((c for c in companies if c.get("enabled", True)), key=lambda c: c["ats"] == "feed")
-    official = {}
-    live_boards: dict[str, set[str]] = {}
-
+    boards = [c for c in companies if c.get("enabled", True)]
     applied = ApplicationIndex(applications or [])
-    index = PostingIndex(saved_jobs or [])
     preferences = preferences or {}
-    sources = []
-    candidates_to_verify = []
-    applied_matches: list[dict[str, str]] = []
-    counts = dict(postings=0, role=0, location=0, closed=0, seen=0, experience=0, pay=0, avoided=0, duplicates=0)
-    today = local_today_iso()
-    matched_results: list[dict[str, Any]] = []
-    company_stats: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
-
-    def run_company(company: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], str | None]:
-        fetcher = company.get("fetch") or FETCHERS.get(company["ats"])
-        if not fetcher:
-            return company, [], f"Unsupported ATS: {company['ats']}"
-        try:
-            postings = fetcher() if company["ats"] == "feed" else fetcher(company)
-            return company, postings, None
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 429 and company["ats"] == "workday":
-                return company, [], "Workday rate limit (HTTP 429). Board check deferred until a later scan."
-            return company, [], f"Board unavailable (HTTP {exc.response.status_code})"
-        except Exception as exc:  # noqa: BLE001
-            return company, [], str(exc)
-
-    def track(phase, task, total):
-        # Count workers as they finish, but process results in the original order
-        # so official boards still take precedence over directory feeds.
-        if not progress:
-            return task
-        lock = threading.Lock()
-        completed = 0
-        progress(phase, completed, total)
-
-        def counted(item):
-            nonlocal completed
-            result = task(item)
-            with lock:
-                completed += 1
-                progress(phase, completed, total)
-            return result
-
-        return counted
-
-    with cf.ThreadPoolExecutor(max_workers=workers) as ex:
-        fetch = track("boards", run_company, len(enabled_companies))
-        for company, postings, err in ex.map(fetch, enabled_companies):
-            feed = company["ats"] == "feed"
-            if feed:
-                sources.append({"name": company["name"], "count": None if err else len(postings),
-                                "complete": company["complete"] and not err})
-            else:
-                company_stats.append({"id": company["id"], "count": None if err else len(postings),
-                                      "error": err[:240] if err else None})
-            if err:
-                errors.append({"company": company["name"], "error": err[:240]})
-                continue
-            prefix = f"{company['ats']}:{company['token']}:"
-            if not feed or company["complete"]:
-                live_boards[prefix] = {prefix + str(job["id"]) for job in postings}
-            if not feed:
-                official.update((prefix + str(job["id"]), job) for job in postings)
-            counts["postings"] += len(postings)
-            for job in postings:
-                name = job["company"] if feed else company["name"]
-                ref = board_reference(job["url"]) if feed else None
-                if ref:
-                    direct = official.get(":".join(ref))
-                    if direct:
-                        # Retain directory labels, but never let a shorter summary hide
-                        # an official experience requirement, closing date or salary.
-                        job = {**job, **{k: direct[k] for k in ("title", "desc", "closes", "comp", "posted", "location")
-                                        if direct.get(k)}, "official_description": bool(direct.get("desc"))}
-                preference = preferences.get(employer_key(name))
-                if preference == "avoid":
-                    counts["avoided"] += 1
-                    continue
-                if job.get("closes") and job["closes"] < today:
-                    counts["closed"] += 1
-                    continue
-                # A multi-site Workday ad only names its cities in the detail response.
-                needs_cities = company["ats"] == "workday" and job["location"] == "Australia"
-                request = detail_request(company["ats"], company["token"], job, ref)
-                needs_streams = request and PROGRAM_TITLE.search(job["title"])
-                if not needs_streams and not compiled.matches_role(job):
-                    counts["role"] += 1
-                    continue
-                if not needs_cities and not compiled.matches_place(job["location"]):
-                    counts["location"] += 1
-                    continue
-                key = prefix + str(job["id"])
-                if ref:
-                    board_prefix = f"{ref[0]}:{ref[1]}:"
-                    if board_prefix in live_boards:
-                        # The official snapshot controls whether this posting is still open.
-                        if board_prefix + ref[2] not in live_boards[board_prefix]:
-                            counts["closed"] += 1
-                            continue
-                    else:
-                        candidates_to_verify.append({"company": name, "link": job["url"]})
-                matched_results.append({
-                    **job,
-                    "detail_request": request,
-                    "key": key,
-                    "company_id": company["id"],
-                    "ats": company["ats"],
-                    "token": company["token"],
-                    "company": name,
-                    "targeted": preference == "favourite" or company.get("targeted"),
-                    "source": company["name"] if feed else ATS_LABELS.get(company["ats"], "Job board"),
-                    "sector": company.get("sector", ""),
-                })
-
     review_keys = review_keys or set()
-    flagged: list[dict[str, Any]] = []
     refresh_keys = {row["dedupe_key"] for row in saved_jobs or [] if row.get("refresh_detail")}
-    refreshed = []
-    matched_keys: list[str] = []
-    new_count = 0
+    details = ScanDetails(cache)
+    today = local_today_iso()
 
-    details = ScanDetails()
-    counts["summary_only"] = 0
-    unrestricted = CompiledScanFilters(ScanFilters())
+    counts = dict(postings=0, role=0, location=0, closed=0, seen=0, experience=0, unclear=0, pay=0, avoided=0,
+                  duplicates=0, summary_only=0)
+    live_boards: dict[str, set[str]] = {}
+    official: dict[str, dict] = {}
+    unread = {(c["ats"], c["token"]) for c in boards if c["ats"] != "feed"}
+    held: dict[tuple[str, str], list[tuple]] = defaultdict(list)
+    board_reports: dict[int, tuple[dict, int | None, str | None]] = {}
+    candidates: list[tuple[tuple, dict[str, str]]] = []
+    reviews: list[tuple[tuple, dict[str, Any], cf.Future]] = []
+    discovered: list[dict[str, Any]] = []
+    review_lock = threading.Lock()
+    all_read = False
+    reviewed = 0
 
-    def evaluate(r: dict[str, Any]) -> tuple[dict, str | dict, str | None]:
+    def report_reviews() -> None:
+        if progress and all_read:
+            progress("review", reviewed, len(reviews))
+
+    def read_board(company: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
+        if company["ats"] != "feed" and company["ats"] not in FETCHERS:
+            return [], f"Unsupported ATS: {company['ats']}"
+        problem = None
+        try:
+            postings = company["fetch"]() if company["ats"] == "feed" else read_listing(company, cache)
+        except IncompleteResults as exc:
+            postings, problem = exc.jobs, f"{exc}. {board_error(company, exc.__cause__)}"
+        except Exception as exc:  # noqa: BLE001
+            postings, problem = [], board_error(company, exc)
+        return [job for job in postings if job.get("title")], problem and problem[:240]
+
+    def evaluate(r: dict[str, Any]) -> tuple[str | dict, str | None]:
         error = None
         known = r["key"] in known_keys and not (r["key"] in review_keys and r["targeted"])
         needs_detail = not (compiled.matches_role(r) and compiled.matches_place(r["location"]))
         skip = "cache" if mark_seen_only else applied.match(r) or ("seen" if known else None)
         refresh = skip == "seen" and r["key"] in refresh_keys
         if skip and not needs_detail and not refresh:
-            return r, skip, None
+            return skip, None
+        if not skip and compiled.title_rules_out(r):
+            return "experience", None
         request = r["detail_request"]
-        if request:
+        needed = needs_detail or r["targeted"] or (compiled.reads_ads and not skip)
+        if request and not needed and not details.spare(request):
+            r["detail_loaded"] = False  # Later scans fill it in, and so does opening the job.
+        elif request:
             detail, error = details.load(request)
             r["detail_loaded"] = bool(detail.get("desc"))
             if detail.get("closed") or (detail.get("closes") and detail["closes"] < today):
-                return r, "closed", None
+                return "closed", None
             if detail.get("location") and r["location"] == "Australia":
                 r["location"] = detail["location"] + "; Australia"
             if detail.get("closes"):
                 r["closes"] = detail["closes"]
             if r["detail_loaded"]:
+                r.pop("markup", None)
                 r["desc"] = detail["desc"]
         else:
             r["detail_loaded"] = bool(r.get("official_description") or (
-                r["ats"] != "feed" and r.get("desc") and not r.get("needs_detail")
+                r["ats"] != "feed" and ad_text(r) and not r.get("needs_detail")
             ))
         if not compiled.matches_role(r):
-            return r, "role", error
+            return "role", error
         if not compiled.matches_place(r["location"]):
-            return r, "location", error
+            return "location", error
         if not skip and r["ats"] == "workday":
             skip = applied.match(r)  # The detail response can resolve a city.
         if skip:
-            return r, skip, error
-        return r, compiled.screen(r, r.get("desc") or ""), error
+            return skip, error
+        return compiled.screen(r, ad_text(r)), error
 
-    with cf.ThreadPoolExecutor(max_workers=12) as ex:
-        merged: set[str] = set()
-        reported: set[tuple[str, str]] = set()
-        review = track("review", evaluate, len(matched_results))
-        for r, result, error in ex.map(review, matched_results):
-            if error:
-                provider, token, _ = r["detail_request"]
-                origin = token if provider == "page" else r["company"]
-                if (origin, error) not in reported:
-                    reported.add((origin, error))
-                    errors.append({"company": origin, "error": error})
-            if r["key"] in merged:
-                continue
-            merged.add(r["key"])
-            if isinstance(result, str) and result in ("role", "location", "closed"):
+    def review(r: dict[str, Any]) -> tuple[str | dict | None, str | None]:
+        nonlocal reviewed
+        try:
+            return evaluate(r)
+        except Exception as exc:  # noqa: BLE001
+            # One unusual ad must not discard the results of the whole scan.
+            return None, f"An ad could not be read ({type(exc).__name__})"
+        finally:
+            with review_lock:
+                reviewed += 1
+                report_reviews()
+
+    def consider(order: tuple, company: dict[str, Any], job: dict[str, Any], ref: tuple | None) -> None:
+        """Review a job if its title and place match the search."""
+        feed = company["ats"] == "feed"
+        if direct := ref and official.get(":".join(ref)):
+            # Retain directory labels, but never let a shorter summary hide
+            # an official experience requirement, closing date or salary.
+            job = {**job, **{k: direct[k] for k in ("title", "desc", "markup", "closes", "comp", "posted", "location")
+                             if direct.get(k)}, "official_description": bool(direct.get("desc") or direct.get("markup"))}
+        name = job["company"] if feed else company["name"]
+        preference = preferences.get(employer_key(name))
+        if preference == "avoid":
+            counts["avoided"] += 1
+            return
+        if job.get("closes") and job["closes"] < today:
+            counts["closed"] += 1
+            return
+        if not compiled.matches_role(job):
+            # The streams of a graduate program may only be listed in the full ad.
+            if not (PROGRAM_TITLE.search(job["title"]) and detail_request(company["ats"], company["token"], job, ref)):
+                counts["role"] += 1
+                # The Australian directories are short, and an employer on them hires for many kinds of jobs.
+                if feed and in_australia(job["location"]) and compiled.matches_place(job["location"]):
+                    candidates.append((order, {"company": name, "link": job["url"], "location": job["location"], "matching": False}))
+                return
+        # A multi-site Workday ad only names its cities in the detail response.
+        needs_cities = company["ats"] == "workday" and job["location"] == "Australia"
+        if not needs_cities and not compiled.matches_place(job["location"]):
+            counts["location"] += 1
+            return
+        prefix = f"{company['ats']}:{company['token']}:"
+        listed = live_boards.get(f"{ref[0]}:{ref[1]}:") if ref else None
+        if listed is not None and ":".join(ref) not in listed:
+            # The official snapshot controls whether this posting is still open.
+            counts["closed"] += 1
+            return
+        if feed and listed is None:
+            candidates.append((order, {"company": name, "link": job["url"], "location": job["location"], "matching": True}))
+        request = detail_request(company["ats"], company["token"], job, ref)
+        row = {
+            **job,
+            "detail_request": request,
+            "reference": ref,
+            "key": prefix + str(job["id"]),
+            "company_id": company["id"],
+            "ats": company["ats"],
+            "token": company["token"],
+            "company": name,
+            "targeted": preference == "favourite" or company.get("targeted"),
+            "source": company["name"] if feed else ATS_LABELS.get(company["ats"], "Job board"),
+            "sector": company.get("sector", ""),
+        }
+        site, limit = request_site(request)
+        with review_lock:
+            reviews.append((order, row, queue.submit(site, limit, review, row)))
+
+    def receive(rank: tuple, company: dict[str, Any], postings: list[dict[str, Any]], error: str | None) -> None:
+        """Take in a board's complete listing."""
+        feed = company["ats"] == "feed"
+        board = (company["ats"], company["token"])
+        prefix = f"{company['ats']}:{company['token']}:"
+        counts["postings"] += len(postings)
+        if not error and (not feed or company["complete"]):
+            live_boards[prefix] = {prefix + str(job["id"]) for job in postings}
+        if not feed:
+            official.update((prefix + str(job["id"]), job) for job in postings)
+        for number, job in enumerate(postings):
+            ref = board_reference(job["url"]) if feed else None
+            entry = ((*rank, number), company, job, ref)
+            if ref and ref[:2] in unread:
+                held[ref[:2]].append(entry)
+            else:
+                consider(*entry)
+        if not feed:
+            unread.discard(board)
+            for entry in held.pop(board, ()):
+                consider(*entry)
+
+    with SiteQueue(24) as queue:
+        with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+            # Sources with many pages take the longest, so they start first.
+            slow_first = sorted(range(len(boards)), key=lambda i: boards[i]["ats"] not in ("feed", "workday"))
+            pending = {pool.submit(read_board, boards[i]): i for i in slow_first}
+            directories = sum(company["ats"] == "feed" for company in boards)
+            learning: cf.Future | None = None
+            if progress:
+                progress("boards", 0, len(boards))
+            for done, future in enumerate(cf.as_completed(pending), 1):
+                position = pending[future]
+                company = boards[position]
+                postings, error = future.result()
+                board_reports[position] = company, len(postings) if postings or not error else None, error
+                # Results keep the order of the boards, with the employers' own ahead of the directories.
+                receive((2 if company["ats"] == "feed" else 0, position), company, postings, error)
+                directories -= company["ats"] == "feed"
+                if registered is not None and candidates and not directories and learning is None:
+                    # Every directory has been read. Check the employers behind their ads while the other boards load.
+                    candidates.sort(key=lambda pair: pair[0])
+                    learning = pool.submit(verified_boards, [c for _, c in candidates], registered, cache=cache)
+                if progress:
+                    progress("boards", done, len(boards))
+            if learning and progress:
+                progress("learning", 0, 0)
+            for position, (board, postings) in enumerate(learning.result() if learning else ()):
+                if preferences.get(employer_key(board["name"])) != "avoid":
+                    discovered.append(board | {"id": f"{board['ats']}:{board['token']}", "count": len(postings)})
+                    receive((1, position), discovered[-1], postings, None)
+        with review_lock:
+            all_read = True
+            report_reviews()
+
+        reviews.sort(key=lambda entry: entry[0])
+        outcomes = [(row, *future.result()) for _, row, future in reviews]
+
+    sources = []
+    company_stats = []
+    errors: list[dict[str, str]] = []
+    for _, (company, count, error) in sorted(board_reports.items(), key=lambda item: (item[1][0]["ats"] == "feed", item[0])):
+        if company["ats"] == "feed":
+            sources.append({"name": company["name"], "count": count, "complete": company["complete"] and not error})
+        else:
+            company_stats.append({"id": company["id"], "count": count, "error": error})
+        if error:
+            errors.append({"company": company["name"], "error": error})
+
+    index = PostingIndex(saved_jobs or [])
+    flagged: list[dict[str, Any]] = []
+    refreshed = []
+    applied_matches: list[dict[str, str]] = []
+    matched_keys: list[str] = []
+    new_count = 0
+    merged: set[str] = set()
+    reported: set[tuple[str, str]] = set()
+    for r, result, error in outcomes:
+        if error:
+            request = r["detail_request"]
+            origin = request[1] if request and request[0] == "page" else r["company"]
+            if (origin, error) not in reported:
+                reported.add((origin, error))
+                errors.append({"company": origin, "error": error})
+        if result is None or r["key"] in merged:
+            continue
+        merged.add(r["key"])
+        if ref := r["reference"]:
+            # The employer's board may have been learned after this ad was reviewed.
+            listed = live_boards.get(f"{ref[0]}:{ref[1]}:")
+            if listed is not None and ":".join(ref) not in listed:
+                result = "closed"
+        if isinstance(result, str) and result in ("role", "location", "closed"):
+            counts[result] += 1
+            continue
+        if r.get("detail_loaded") and r["key"] in refresh_keys:
+            # Backfill older summaries even if this scan's filters would exclude the ad.
+            refreshed.append(ad_details(r["key"], r))
+        matched_keys.append(r["key"])
+        if result in ("posting", "employer_title_city"):
+            applied_matches.append({
+                "company": r["company"], "role": r["title"], "location": r["location"],
+                "link": r["url"], "basis": result,
+            })
+            continue
+        if r.get("detail_loaded") is False and result not in ("seen", "cache"):
+            counts["summary_only"] += 1
+        if r["key"] not in known_keys:
+            new_count += 1
+        if isinstance(result, str):
+            if result != "cache":
                 counts[result] += 1
-                continue
-            if r.get("detail_loaded") and r["key"] in refresh_keys:
-                # Backfill older summaries even if this scan's filters would exclude the ad.
-                facts = unrestricted.screen(r, r["desc"])
-                refreshed.append({
-                    "key": r["key"], "description": r["desc"], "pay": facts["pay"],
-                    "years": facts["years_required"], "level": facts["level"],
-                    "closes": r.get("closes"),
-                })
-            matched_keys.append(r["key"])
-            if result in ("posting", "employer_title_city"):
-                applied_matches.append({
-                    "company": r["company"], "role": r["title"], "location": r["location"],
-                    "link": r["url"], "basis": result,
-                })
-                continue
-            if r.get("detail_loaded") is False and result not in ("seen", "cache"):
-                counts["summary_only"] += 1
-            if r["key"] not in known_keys:
-                new_count += 1
-            if isinstance(result, str):
-                if result != "cache":
-                    counts[result] += 1
-                continue
-            verdict = result
-            desc = r.get("desc") or ""
-            locations = parse_job_locations(r["location"])
-            countries = {place.country for place in locations}
-            country = next(iter(countries)) if len(countries) == 1 else None
-            item = {
-                "company_id": r["company_id"],
-                "dedupe_key": r["key"],
-                "priority": verdict["priority"],
-                "fit": None,
-                "company": r["company"],
-                "role": r["title"],
-                "location": r["location"],
-                "region": country or "",
-                "track": verdict["track"],
-                "level": verdict["level"],
-                "why_fits": verdict["why_fits"],
-                "watch_outs": verdict["watch_outs"],
-                "pay": verdict["pay"],
-                "posted_date": r.get("posted"),
-                "closes_date": r.get("closes"),
-                "found_date": today,
-                "source": r["source"],
-                "link": r["url"],
-                "status": "Not started",
-                "notes": "",
-                "years_required": verdict["years_required"],
-                "description": desc,
-                "detail_loaded": r["detail_loaded"],
-            }
-            if index.duplicate(item):
-                counts["duplicates"] += 1
-                new_count -= int(r["key"] not in known_keys)
-                continue
-            index.add(item)
-            flagged.append(item)
+            if result == "unclear":
+                counts["experience"] += 1  # The unclear ones are part of the jobs left out over experience.
+            continue
+        verdict = result
+        countries = {place.country for place in parse_job_locations(r["location"])}
+        country = next(iter(countries)) if len(countries) == 1 else None
+        item = {
+            "company_id": r["company_id"],
+            "dedupe_key": r["key"],
+            "priority": verdict["priority"],
+            "fit": None,
+            "company": r["company"],
+            "role": r["title"],
+            "location": r["location"],
+            "region": country or "",
+            "track": verdict["track"],
+            "level": verdict["level"],
+            "why_fits": verdict["why_fits"],
+            "watch_outs": verdict["watch_outs"],
+            "pay": verdict["pay"],
+            "posted_date": r.get("posted"),
+            "closes_date": r.get("closes"),
+            "found_date": today,
+            "source": r["source"],
+            "link": r["url"],
+            "status": "Not started",
+            "notes": "",
+            "years_required": verdict["years_required"],
+            "description": ad_text(r),
+            "detail_loaded": r["detail_loaded"],
+        }
+        if index.duplicate(item):
+            counts["duplicates"] += 1
+            new_count -= int(r["key"] not in known_keys)
+            continue
+        index.add(item)
+        flagged.append(item)
 
     return {
         "refreshed": refreshed,
         "exchange_rates": compiled.rates.snapshot,
         "sources": sources,
-        "candidates_to_verify": candidates_to_verify,
+        "discovered": discovered,
         "live_boards": live_boards,
         "total_matched": len(matched_keys),
         "all_keys": matched_keys,

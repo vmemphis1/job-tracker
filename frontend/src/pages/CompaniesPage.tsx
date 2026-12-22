@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { FlaskConical, Loader2, Plus, Trash2, X } from "lucide-react";
 import { api } from "../api";
-import type { AtsType, Company, EmployerPreference } from "../types";
+import type { Company, EmployerPreference } from "../types";
 import { AtsBadge } from "../components/Badge";
 
 interface Props {
@@ -23,8 +23,7 @@ export function CompaniesPage({ refreshKey, onMutated }: Props) {
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
   const [preference, setPreference] = useState<EmployerPreference["preference"]>("favourite");
-  const [ats, setAts] = useState<AtsType>("greenhouse");
-  const [token, setToken] = useState("");
+  const [link, setLink] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -49,12 +48,12 @@ export function CompaniesPage({ refreshKey, onMutated }: Props) {
   async function changePreference(
     name: string,
     next: EmployerPreference["preference"] | null,
-    board?: Pick<Company, "ats" | "token">,
+    boardLink?: string,
   ) {
     setSaving(true);
     setError(null);
     try {
-      await api.saveEmployerPreference(name, next, board);
+      await api.saveEmployerPreference(name, next, boardLink);
       setPreferences((current) => {
         const updated = current.filter((item) => employerKey(item.name) !== employerKey(name));
         if (next) updated.push({ name, preference: next });
@@ -75,12 +74,11 @@ export function CompaniesPage({ refreshKey, onMutated }: Props) {
     const typedName = name.trim();
     if (!typedName || saving) return;
     const board = catalog.find((entry) => employerKey(entry.name) === employerKey(typedName));
-    const newBoard =
-      preference === "favourite" && token.trim() ? { ats, token: token.trim() } : undefined;
+    const newBoard = preference === "favourite" ? link.trim() : "";
     if (await changePreference(board?.name ?? typedName, preference, newBoard)) {
       setAdding(false);
       setName("");
-      setToken("");
+      setLink("");
       setPreference("favourite");
     }
   }
@@ -267,31 +265,22 @@ export function CompaniesPage({ refreshKey, onMutated }: Props) {
               </select>
             </label>
             {preference === "favourite" && (
-              <details className="space-y-3">
-                <summary>Connect a job board</summary>
-                <label className="block">
-                  ATS provider
-                  <select
-                    value={ats}
-                    onChange={(event) => setAts(event.target.value as AtsType)}
-                    className="mt-1 block w-full rounded border border-slate-200 bg-white px-3 py-2"
-                  >
-                    <option value="greenhouse">Greenhouse</option>
-                    <option value="lever">Lever</option>
-                    <option value="ashby">Ashby</option>
-                    <option value="personio">Personio</option>
-                    <option value="smartrecruiters">SmartRecruiters</option>
-                  </select>
-                </label>
-                <label className="block">
-                  Board token
-                  <input
-                    value={token}
-                    onChange={(event) => setToken(event.target.value)}
-                    className="mt-1 w-full rounded border border-slate-200 px-3 py-2"
-                  />
-                </label>
-              </details>
+              <div>
+                <label htmlFor="board-link">Job board link (Optional)</label>
+                <input
+                  id="board-link"
+                  inputMode="url"
+                  autoComplete="off"
+                  maxLength={500}
+                  value={link}
+                  onChange={(event) => setLink(event.target.value)}
+                  aria-describedby="board-link-help"
+                  className="mt-1 w-full rounded border border-slate-200 px-3 py-2"
+                />
+                <p id="board-link-help" className="mt-1 text-xs text-slate-600">
+                  Works with Greenhouse, Lever, Ashby, SmartRecruiters, Personio and Workday.
+                </p>
+              </div>
             )}
             <div className="flex justify-end gap-3 pt-2">
               <button type="button" disabled={saving} onClick={() => setAdding(false)}>

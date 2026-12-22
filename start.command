@@ -22,10 +22,14 @@ fi
 echo "Checking backend Python dependencies..."
 (cd "$ROOT_DIR/backend" && uv sync --locked --inexact)
 
-# Ensure frontend production bundle exists
-if [[ ! -f "$ROOT_DIR/frontend/dist/index.html" ]]; then
+# Build the interface when it is missing or an update has changed it.
+BUILD="$ROOT_DIR/frontend/dist/index.html"
+if [[ ! -f "$BUILD" || -n "$(cd "$ROOT_DIR/frontend" && find src index.html package-lock.json vite.config.ts -newer "$BUILD" | head -n 1)" ]]; then
   echo "Building frontend bundle..."
-  (cd "$ROOT_DIR/frontend" && npm install && npm run build)
+  if ! (cd "$ROOT_DIR/frontend" && npm install && npm run build); then
+    [[ -f "$BUILD" ]] || exit 1
+    echo "The build did not work, so the previous interface will be used."
+  fi
 fi
 
 # Open browser automatically once the server responds

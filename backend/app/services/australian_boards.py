@@ -3,11 +3,29 @@ from __future__ import annotations
 
 import html
 import re
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from urllib.parse import urlencode
 
-from app.job_locations import REGION_NAMES, geography, parse_job_locations, place_key, with_country
-from app.services.board_http import fetch_board, strip_html
+from app.job_locations import Place, describe, read_places
+from app.services.board_http import fetch_board, in_parallel, search_in_rounds, strip_html
+
+
+def listing_pages(address: str, first: int, link: str, step: Callable[[str], int]) -> Iterator[str]:
+    """Read a listing a few pages at a time. It ends where the links to the next page number end."""
+    waiting = [first]
+    size = count = 0
+    while waiting:
+        pages = in_parallel(lambda number: fetch_board(address.format(number), text=True), waiting)
+        count += len(pages)
+        if count > 200:
+            raise ValueError("Incomplete results")
+        yield from pages
+        size = size or step(pages[0])
+        linked = {int(number) for page in pages for number in re.findall(link, page)}
+        number, waiting = waiting[-1], []
+        while size and (number := number + size) in linked:
+            waiting.append(number)
 
 
 def field(pattern: str, block: str) -> str:
@@ -15,39 +33,21 @@ def field(pattern: str, block: str) -> str:
     return strip_html(match[1]) if match else ""
 
 
-def au_locations(text: str) -> str:
-    places = []
-    for place in re.split(r",\s*|\s+or\s+|\s*\|\s*", text):
-        place = re.sub(r"^(?:Aus - )|(?: region| campus| CBD| Metro \w+)$", "", place.strip(), flags=re.I)
-        place = re.sub(r"^Brisbane - .*$", "Brisbane", place)
-        if place and place not in ("Various", "To be negotiated"):
-            places.append(with_country(place, "AU"))
-    return "; ".join(dict.fromkeys(places)) or "Australia"
+def name_places(parts: list[str], state: str | None = None) -> str:
+    """Name the places in an ad from an Australian source. An office overseas keeps its own country."""
+    home = ("AU", state)
+    places = [place for part in parts for place in read_places(part, home) or [Place(*home)]]
+    return "; ".join(dict.fromkeys(describe(place) for place in places))
 
 
-AU_REGIONS = "|".join([*REGION_NAMES["AU"], *REGION_NAMES["AU"].values()])
+def au_locations(text: str, state: str | None = None) -> str:
+    return name_places(re.split(r",\s*|\s+or\s+|\|", text), state)
 
 
 def directory_locations(text: str) -> str:
-    """Australian directories can list overseas offices and address text alongside cities."""
-    cities = geography()[3]
-    locations = []
-    for raw in text.split("|"):
-        place = re.sub(r"\s+\+\d+$", "", raw.strip())
-        place = re.sub(r"^(?:\d+ locations? |AU-|Australia-)", "", place, flags=re.I)
-        place = re.sub(r"[- ]+Australia$", "", place, flags=re.I)
-        place = re.sub(rf"^(?:{AU_REGIONS})-", "", place, flags=re.I)
-        place = re.sub(rf"[- ](?:{AU_REGIONS}|campus|cbd(?: area)?|metropolitan|inner city)$", "", place, flags=re.I)
-        place = re.sub(r"\s+(?:- |\d|International House\b).*", "", place, flags=re.I)
-        if not place or place.casefold() in {"unknown", "islandwide", "pipeline", "cbd"}:
-            continue
-        candidates = cities.get(place_key(place), [])
-        if any(c["countrycode"] == "AU" for c in candidates) or place.casefold() == "remote":
-            place = with_country(place, "AU")
-        elif not parse_job_locations(place) and "australia" in raw.lower():
-            place = with_country(place, "AU")
-        locations.append(place)
-    return "; ".join(dict.fromkeys(locations))
+    if text.casefold() == "islandwide":  # Singapore
+        return "Singapore"
+    return name_places(re.sub(r"^\d+ locations?\s", "", text).split("|"))
 
 
 def qld_page(page: str) -> list[dict]:
@@ -67,7 +67,7 @@ def qld_page(page: str) -> list[dict]:
             "id": counter or path.split("/")[-1], "url": "https://smartjobs.qld.gov.au" + path,
             "title": field(r'result-title"><strong>(.*?)</strong>', block),
             "company": field(r'</strong>,?\s*(.*?)</span>', block) or "Queensland Government",
-            "location": au_locations(field(r'class="locality">(.*?)</strong>', block)),
+            "location": au_locations(field(r'class="locality">(.*?)</strong>', block), "QLD"),
             "desc": field(r'class="search-description">(.*?)</div>', block),
             "closes": field(r'date-closes" datetime="([\d-]+)', block) or None,
             "comp": comp, "posted": None,
@@ -77,37 +77,35 @@ def qld_page(page: str) -> list[dict]:
     return jobs
 
 
+SMART_JOBS_PAGES = 40
+
+
 def smart_jobs(keywords: list[str]) -> list[dict]:
-    jobs = {}
-    # Search terms separately. The portal returns 20 ads per page. Give each
-    # term a first page before spending the remaining budget on deeper matches.
-    pending = [(term, 0) for term in keywords or [""]]
-    for _ in range(max(12, len(pending))):
-        if not pending:
-            break
-        term, offset = pending.pop(0)
+    def search(query: tuple[str, int]) -> tuple[list[dict], tuple[str, int] | None]:
+        term, offset = query
         params = {"in_organid": 14904, "in_skills": term}
         if offset:
             params.update(in_pg=offset, in_nav="next_set")
-        url = "https://smartjobs.qld.gov.au/jobtools/jncustomsearch.searchResults?" + urlencode(params)
-        page = fetch_board(url, text=True)
-        results = qld_page(page)
-        jobs.update((job["id"], job) for job in results)
-        if f"in_pg.value={offset + 20};" in page and results:
-            pending.append((term, offset + 20))
-    return list(jobs.values())
+        page = fetch_board("https://smartjobs.qld.gov.au/jobtools/jncustomsearch.searchResults?" + urlencode(params), text=True)
+        jobs = qld_page(page)
+        # The portal returns 20 ads per page.
+        more = jobs and f"in_pg.value={offset + 20};" in page
+        return jobs, (term, offset + 20) if more else None
+
+    queries = [(term, 0) for term in keywords or [""]]
+    return search_in_rounds(search, queries, max(SMART_JOBS_PAGES, len(queries)))
 
 
 PAGEUP = {
-    "sahealth": ("532/caw", "SA Health"),
-    "tasgov": ("759/cw", "Tasmanian Government"),
-    "monash": ("513/cw", "Monash University"),
-    "cpb": ("434/caw", "CPB Contractors"),
+    "sahealth": ("532/caw", "SA Health", "SA"),
+    "tasgov": ("759/cw", "Tasmanian Government", "TAS"),
+    "monash": ("513/cw", "Monash University", "VIC"),
+    "cpb": ("434/caw", "CPB Contractors", None),
 }
 
 
 def pageup_page(page: str, token: str) -> list[dict]:
-    board, employer = PAGEUP[token]
+    board, employer, state = PAGEUP[token]
     parts = re.split(r'<a class="job-link" href="(/[\w/-]+)">', page)
     if len(parts) == 1:
         raise ValueError("No PageUp job cards returned")
@@ -123,37 +121,30 @@ def pageup_page(page: str, token: str) -> list[dict]:
             def cell(label):
                 return field(rf"{label}:</h3>\s*<div[^>]*>(.*?)</div>", block)
             company = cell("Agency") or employer
-            place = cell("Location") or "Tasmania"
+            place = cell("Location")
             desc = cell("Job description")
             comp = cell("Salary")
         else:
             desc = field(r'<tr class="summary">\s*<td[^>]*>(.*?)</td>', block) or field(r"<p>(.*?)</p>", block)
-        location = au_locations(place)
-        if token == "cpb":
-            location = "; ".join(with_country(p.strip().removeprefix("Aus - "), "AU")
-                                 if p.strip().startswith("Aus - ") else p.strip() for p in place.split(","))
         jobs.append({
             "id": match[1], "url": "https://careers.pageuppeople.com" + path,
             "title": strip_html(block.partition("</a>")[0]), "company": company,
-            "location": location, "posted": None, "desc": desc, "comp": comp,
+            "location": au_locations(place, state), "posted": None, "desc": desc, "comp": comp,
             "closes": field(r'<time datetime="([\d-]+)', block) or None,
         })
     return jobs
 
 
 def pageup(token: str) -> list[dict]:
-    board, _ = PAGEUP[token]
+    board, *_ = PAGEUP[token]
     jobs = {}
-    for page_number in range(1, 31):
-        page = fetch_board(f"https://careers.pageuppeople.com/{board}/en/listing/?page={page_number}&page-items=100", text=True)
+    address = f"https://careers.pageuppeople.com/{board}/en/listing/?page={{}}&page-items=100"
+    for page in listing_pages(address, 1, r'data-page="(\d+)"', lambda page: 1):
         previous = len(jobs)
-        for job in pageup_page(page, token):
-            jobs[job["id"]] = job
+        jobs.update((job["id"], job) for job in pageup_page(page, token))
         if len(jobs) == previous:
             raise ValueError("Repeated PageUp page")
-        if f'data-page="{page_number + 1}"' not in page:
-            return list(jobs.values())
-    raise ValueError("Incomplete PageUp results")
+    return list(jobs.values())
 
 
 SUCCESSFACTORS = {
@@ -165,9 +156,8 @@ SUCCESSFACTORS = {
 def successfactors(token: str) -> list[dict]:
     host, search, employer = SUCCESSFACTORS[token]
     jobs = {}
-    offset = 0
-    while offset < 5000:
-        page = fetch_board(f"{host}{search}?q=&locationsearch=Australia&startrow={offset}", text=True)
+    address = f"{host}{search}?q=&locationsearch=Australia&startrow={{}}"
+    for page in listing_pages(address, 0, r"startrow=(\d+)\b", lambda page: page.count('<tr class="data-row">')):
         rows = re.findall(r'<tr class="data-row">(.*?)</tr>', page, re.S)
         if not rows:
             raise ValueError("Missing SuccessFactors job rows")
@@ -187,7 +177,4 @@ def successfactors(token: str) -> list[dict]:
                 "title": strip_html(link[3]), "location": location or "Australia",
                 "posted": posted, "desc": "",
             }
-        offset += len(rows)
-        if not re.search(rf'startrow={offset}\b', page):
-            return list(jobs.values())
-    raise ValueError("Incomplete SuccessFactors results")
+    return list(jobs.values())

@@ -146,7 +146,6 @@ export function AddJobModal({ open, defaultTarget, onClose, onCreated }: Props) 
                     required
                     value={company}
                     onChange={(e) => setCompany(e.target.value)}
-                    placeholder="e.g. Stripe"
                     className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
                   />
                 </div>
@@ -156,7 +155,6 @@ export function AddJobModal({ open, defaultTarget, onClose, onCreated }: Props) 
                     required
                     value={role}
                     onChange={(e) => setRole(e.target.value)}
-                    placeholder="e.g. Graduate Software Engineer"
                     className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
                   />
                 </div>
@@ -165,7 +163,7 @@ export function AddJobModal({ open, defaultTarget, onClose, onCreated }: Props) 
                   <input
                     value={location}
                     onChange={(e) => setLocation(e.target.value)}
-                    placeholder="e.g. New York City, United States"
+                    placeholder="e.g. Brisbane, Australia"
                     className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
                   />
                 </div>
@@ -254,7 +252,7 @@ export function AddJobModal({ open, defaultTarget, onClose, onCreated }: Props) 
                 rows={10}
                 value={jsonText}
                 onChange={(e) => setJsonText(e.target.value)}
-                placeholder={'[\n  {"company": "Acme", "role": "Graduate Engineer", "location": "Brisbane, Australia", "link": "https://..."}\n]'}
+                placeholder={'[\n  {"company": "Acme", "role": "Registered Nurse", "location": "Brisbane, Australia", "link": "https://..."}\n]'}
                 className="w-full rounded-xl border border-slate-200 p-3 font-mono text-xs focus:border-blue-500 focus:outline-none"
               />
               <div className="flex justify-end gap-2">

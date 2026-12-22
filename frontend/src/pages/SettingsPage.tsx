@@ -25,9 +25,13 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
   const [testingLlm, setTestingLlm] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [savedLlm, setSavedLlm] = useState<LlmConfig | null>(null);
 
   useEffect(() => {
-    api.getSettings().then(setSettings);
+    api.getSettings().then((loaded) => {
+      setSettings(loaded);
+      setSavedLlm(loaded.llm_config);
+    });
   }, []);
 
   if (!settings) {
@@ -77,6 +81,7 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
     setMessage(null);
     try {
       const saved = await api.updateLlm(settings.llm_config);
+      setSavedLlm(saved);
       setLlm({ ...saved, api_key: "", clear_api_key: false });
       setMessage("AI configuration saved.");
       onSettingsUpdated();
@@ -93,7 +98,7 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
     setMessage(null);
     try {
       const res = await api.testLlm(settings.llm_config);
-      setMessage(`AI connection succeeded: ${res.message}`);
+      setMessage(res.message);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Connection failed");
     } finally {
@@ -186,17 +191,17 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
               <select
                 value={llm.provider}
                 onChange={(e) => {
-                  const p = e.target.value as LlmConfig["provider"];
-                  const defaultModels: Record<LlmConfig["provider"], string> = {
-                    openai: "gpt-4o-mini",
-                    anthropic: "claude-3-5-haiku-latest",
-                    gemini: "gemini-2.5-flash",
-                    openai_compatible: "llama3.1",
-                  };
+                  const provider = e.target.value as LlmConfig["provider"];
+                  const saved = savedLlm?.provider === provider ? savedLlm : null;
+                  const local = provider === "openai_compatible";
                   setLlm({
-                    provider: p,
-                    model: defaultModels[p],
-                    base_url: p === "openai_compatible" ? "http://localhost:11434/v1" : "",
+                    provider,
+                    model: saved?.model ?? "",
+                    base_url: saved?.base_url ?? (local ? "http://localhost:11434/v1" : ""),
+                    // A key belongs to the provider it was saved for.
+                    has_api_key: saved?.has_api_key ?? false,
+                    api_key: "",
+                    clear_api_key: false,
                   });
                 }}
                 className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm"
@@ -212,7 +217,7 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
               <input
                 value={llm.model}
                 onChange={(e) => setLlm({ model: e.target.value })}
-                placeholder="gpt-4o-mini, claude-3-5-haiku-latest..."
+                placeholder={llm.provider === "openai_compatible" ? "llama3.1" : "Leave blank for the recommended model"}
                 className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs"
               />
             </div>
@@ -231,7 +236,7 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
                       ? "Key will be removed when you save"
                       : llm.has_api_key
                         ? "Key saved. Leave blank to keep it, or type a new one"
-                        : "sk-..."
+                        : undefined
                   }
                   className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs"
                 />

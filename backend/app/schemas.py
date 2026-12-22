@@ -200,7 +200,7 @@ class WatchlistPromoteRequest(BaseModel):
 class EmployerBoard(BaseModel):
     ats: AtsType
     token: str = Field(min_length=1)
-    sector: str = "Product / tech"
+    sector: str = ""
 
 
 class CompanyBase(EmployerBoard):
@@ -241,6 +241,8 @@ class EmployerPreferenceUpdate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     preference: Literal["favourite", "avoid"] | None
     board: EmployerBoard | None = None
+    # A link to the employer's job board, as an alternative to naming the board.
+    board_link: str = Field(default="", max_length=500)
 
 
 # ------------------------------------------------------------------ Settings & Profile
@@ -258,7 +260,8 @@ class LlmConfig(BaseModel):
     enabled: bool = False
     provider: Literal["openai", "anthropic", "gemini", "openai_compatible"] = "openai"
     base_url: str = ""
-    model: str = "gpt-4o-mini"
+    # Blank uses the current low-cost model of the chosen provider.
+    model: str = ""
     # Write-only: the API never returns a saved key. Leave blank on save to keep the saved key.
     api_key: str = ""
     auto_assess_new_finds: bool = False

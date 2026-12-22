@@ -4,14 +4,11 @@ from __future__ import annotations
 from datetime import date
 import re
 
-from app.job_locations import REGION_NAMES, geography, parse_job_locations, place_key
+from app.job_locations import REGION_NAMES, read_places
 from app.services import programs
 from app.services.programs import COMMERCE, COMPANY_PREFIX, QUEENSLAND, Program, Window, visible_text
 from app.services.scan_search import matches_location
 
-# GeoNames admin1 codes, not postal abbreviations.
-AU_STATES = {"01": "ACT", "02": "NSW", "03": "NT", "04": "QLD", "05": "SA",
-             "06": "TAS", "07": "VIC", "08": "WA"}
 QLD_PREFIX = QUEENSLAND + "/programs/"
 DIRECTORIES = {QUEENSLAND: "Queensland Government", COMMERCE: "Commerce Tracker"}
 
@@ -32,15 +29,11 @@ def covers(location: str, query: str) -> bool:
         return matches_location(location, query)
     if requested := state_codes(query):
         return bool(requested & states)
-    for place in parse_job_locations(query):
-        if place.remote or place.country != "Australia":
-            continue
-        if not place.city:
-            return True
-        cities = geography()[3].get(place_key(place.city), [])
-        if any(c["countrycode"] == "AU" and AU_STATES.get(c["admin1code"]) in states for c in cities):
-            return True
-    return False
+    return any(
+        not place.remote and place.country == "AU"
+        and (not place.city or any(town.state in states for town in place.towns))
+        for place in read_places(query)
+    )
 
 
 QLD_FIELDS = {

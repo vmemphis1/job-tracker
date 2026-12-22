@@ -79,6 +79,7 @@ export default function App() {
   const scanSearch = scanSearchDraft ?? scanSearchFields(settings?.scan_filters);
 
   const wasRunningRef = useRef(false);
+  const phaseRef = useRef("");
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -128,6 +129,9 @@ export default function App() {
       try {
         const st = await api.getScanStatus();
         setScanStatus(st);
+        // The jobs are already saved when the AI starts to assess them.
+        if (st.phase === "ai" && phaseRef.current !== "ai") setRefreshKey((k) => k + 1);
+        phaseRef.current = st.phase;
         if (!st.is_running && wasRunningRef.current) {
           wasRunningRef.current = false;
           await refreshAll();

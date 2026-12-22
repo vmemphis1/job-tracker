@@ -15,13 +15,18 @@ from app.schemas import (
     JobUpdate,
     ManualJsonJobItem,
 )
-from app.services.lifecycle import AVAILABLE, VISIBLE_NEW_FINDS, LISTING_STATUSES, sync_job_lifecycle
+from app.services.lifecycle import (
+    AVAILABLE, VISIBLE_NEW_FINDS, LISTING_STATUSES, refresh_job_details, sync_job_lifecycle,
+)
 from app.services.llm_service import assess_job_with_llm
-from app.services.scanner import fetch_saved_description, infer_track, key_for_link
+from app.services.occupations import infer_track
+from app.services.scanner import fetch_saved_ad, key_for_link
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
 APPLIED_STATUSES = {"Applied", "Online assessment", "Interviewing", "Offer"}
+# Lists leave out the ad itself, which is most of the data and only shown when a job is opened.
+LISTED_COLUMNS = ", ".join(name for name in JobOut.model_fields if name != "description")
 
 
 def _row_to_job(row: sqlite3.Row) -> JobOut:
@@ -90,7 +95,7 @@ def list_jobs(
             params.extend([like] * 7)
 
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        rows = conn.execute(f"SELECT * FROM jobs {where_sql} ORDER BY {order_sql}", params).fetchall()
+        rows = conn.execute(f"SELECT {LISTED_COLUMNS} FROM jobs {where_sql} ORDER BY {order_sql}", params).fetchall()
     jobs = [_row_to_job(r) for r in rows]
     if region:
         key = region.casefold()
@@ -145,6 +150,32 @@ def get_job(job_id: int) -> JobOut:
         if not row:
             raise HTTPException(status_code=404, detail="Job not found")
         return _row_to_job(row)
+
+
+def _load_ad(job_id: int) -> dict[str, Any]:
+    """A job with its full ad, which is fetched now if the scan only saved a summary."""
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if row["detail_loaded"] or not row["dedupe_key"]:
+        return dict(row)
+    ad = fetch_saved_ad(row["dedupe_key"], row["link"], row["role"], row["location"])
+    if not ad:
+        return dict(row)
+    with db_session() as conn:
+        # Looking at a job is no change to it, so the time of the last change stays.
+        if not refresh_job_details(conn, [ad], row["updated_at"]):
+            # An application keeps the details it was saved with.
+            conn.execute(
+                "UPDATE jobs SET description=?, detail_loaded=1 WHERE id=? AND detail_loaded=0", (ad["description"], job_id),
+            )
+        return dict(conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone() or row)
+
+
+@router.post("/{job_id}/open", response_model=JobOut)
+def open_job(job_id: int) -> JobOut:
+    return JobOut(**_load_ad(job_id))
 
 
 @router.post("", response_model=JobOut, status_code=201)
@@ -320,23 +351,13 @@ def promote_job(job_id: int, req: JobPromoteRequest) -> JobOut:
 @router.post("/{job_id}/ai-assess", response_model=JobOut)
 def ai_assess_job(job_id: int) -> JobOut:
     with db_session() as conn:
-        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="Job not found")
         settings = get_all_settings(conn)
-        if not settings.llm_config.enabled:
-            raise HTTPException(
-                status_code=400,
-                detail="AI assessment is disabled. Enable and configure an LLM provider in Settings first.",
-            )
-        job_dict = dict(row)
-
-    fetched = ""
-    if not job_dict["detail_loaded"]:
-        fetched = fetch_saved_description(job_dict.get("dedupe_key") or "", job_dict.get("link") or "")
-        if fetched:
-            job_dict["description"] = fetched
-
+    if not settings.llm_config.enabled:
+        raise HTTPException(
+            status_code=400,
+            detail="AI assessment is disabled. Enable and configure an LLM provider in Settings first.",
+        )
+    job_dict = _load_ad(job_id)
     try:
         result = assess_job_with_llm(job_dict, settings.search_profile, settings.llm_config)
     except Exception as exc:  # noqa: BLE001
@@ -347,9 +368,7 @@ def ai_assess_job(job_id: int) -> JobOut:
         conn.execute(
             """
             UPDATE jobs
-            SET priority=?, fit=?, why_fits=?, watch_outs=?, track=?,
-                description=CASE WHEN detail_loaded=0 THEN coalesce(nullif(?, ''), description) ELSE description END,
-                updated_at=?
+            SET priority=?, fit=?, why_fits=?, watch_outs=?, track=?, updated_at=?
             WHERE id=?
             """,
             (
@@ -358,7 +377,6 @@ def ai_assess_job(job_id: int) -> JobOut:
                 result.why_fits or job_dict["why_fits"],
                 result.watch_outs or job_dict["watch_outs"],
                 result.track_or_theme or job_dict["track"],
-                fetched,
                 now,
                 job_id,
             ),
