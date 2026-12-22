@@ -128,6 +128,8 @@ ADDRESS = re.compile(
 
 
 def place_key(name: str) -> str:
+    if name.isascii():
+        return name.lower()  # There are no accents to take off.
     folded = unicodedata.normalize("NFKD", name.casefold())
     return "".join(char for char in folded if not unicodedata.combining(char))
 
@@ -512,7 +514,7 @@ def open_brackets(segment: str) -> str:
     return re.sub(r"\(([^()]*)\)", keep, segment)
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=16384)
 def read_places(location: str, home: Area | None = None) -> tuple[Place, ...]:
     """Read every place in a location. A name that could be in several countries is taken to be in the home area."""
     places = [

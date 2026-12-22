@@ -13,7 +13,7 @@ KEEP = timedelta(days=3)
 class DetailCache:
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._added: dict[str, dict] = {}
+        self._added: dict[str, str] = {}
         self._now = datetime.now(timezone.utc)
         with db_session() as conn:
             conn.execute("DELETE FROM job_details WHERE fetched_at < ?", ((self._now - KEEP).isoformat(),))
@@ -35,14 +35,15 @@ class DetailCache:
         return json.loads(row["detail_json"]) if row else None
 
     def add(self, request: tuple, detail: dict) -> None:
+        saved = json.dumps(detail)  # The scan may still change the original, for example to save memory.
         with self._lock:
-            self._added[self._key(request)] = detail
+            self._added[self._key(request)] = saved
 
     def save(self) -> None:
         now = datetime.now(timezone.utc).isoformat()
         with self._lock, db_session() as conn:
             conn.executemany(
                 "INSERT OR REPLACE INTO job_details (key, detail_json, fetched_at) VALUES (?, ?, ?)",
-                [(key, json.dumps(detail), now) for key, detail in self._added.items()],
+                [(key, saved, now) for key, saved in self._added.items()],
             )
             self._added.clear()

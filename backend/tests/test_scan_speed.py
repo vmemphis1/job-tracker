@@ -10,10 +10,11 @@ import httpx
 import pytest
 
 from app import database as db
+from app import memory
 from app.job_locations import read_places
 from app.once import once
-from app.schemas import ScanFilters
-from app.services import board_http, scanner
+from app.schemas import ScanFilters, ScanTriggerRequest
+from app.services import board_http, scanner, scheduler
 from app.services.detail_cache import DetailCache
 from app.services.site_queue import SiteQueue
 from tests.test_discovery import posting, source
@@ -109,7 +110,7 @@ def test_a_request_is_repeated_only_when_that_can_help(monkeypatch, answers, req
         return httpx.Response(answer, json={"jobs": []})
 
     client = httpx.Client(transport=httpx.MockTransport(respond))
-    monkeypatch.setattr(board_http, "shared_client", lambda: client)
+    monkeypatch.setattr(board_http, "shared_client", lambda _: client)
     monkeypatch.setattr(board_http, "time", SimpleNamespace(sleep=paused.append))
     if answers[-1] == 200 and requests == len(answers):
         assert board_http.fetch_board("https://api.lever.co/v0/postings/example") == {"jobs": []}
@@ -313,3 +314,78 @@ def test_slow_directories_do_not_change_the_order_or_the_result(monkeypatch):
         result = scanner.scan_job_boards([feed, board()], set())
         assert [(job["source"], job["description"]) for job in result["flagged"]] == [("Ashby", "New graduates welcome")]
         assert result["counts"]["closed"] == 1 and result["counts"]["duplicates"] == 1
+
+
+def test_each_site_keeps_its_own_connections(monkeypatch):
+    monkeypatch.setattr(board_http, "_shared", {})
+    lever = board_http.shared_client("https://api.lever.co/v0/postings/example")
+    assert board_http.shared_client("https://api.lever.co/v0/postings/another") is lever
+    other = board_http.shared_client("https://api.ashbyhq.com/posting-api/job-board/example")
+    assert other is not lever
+    for client in (lever, other):
+        with pytest.raises(board_http.DisallowedHostError):
+            client.get("https://example.org/")
+
+
+def test_a_list_is_read_the_same_way_by_the_faster_parser():
+    text = '{"jobs": [1, 2.5, null, true, "Zürich"]}'
+    assert board_http.unpack(text) == board_http.unpack(text.encode()) == {"jobs": [1, 2.5, None, True, "Zürich"]}
+    with pytest.raises(ValueError):
+        board_http.unpack("<html>Sorry</html>")
+
+
+def test_half_an_emoji_does_not_stop_a_scan_from_being_saved(database, monkeypatch):
+    """Some sites cut off a long text after a number of characters, which can be in the middle of an emoji."""
+    answer = r'''{"jobs": [{"id": 123, "title": "Graduate Engineer \ud83d", "location": {"name": "Sydney, Australia"},
+                  "absolute_url": "https://example.org/123", "content": "New graduates welcome \ude00 \ud83d\ude00"}]}'''
+    client = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, content=answer.encode())))
+    monkeypatch.setattr(board_http, "shared_client", lambda _: client)
+    monkeypatch.setattr(scheduler, "scan_companies", lambda _: [board("greenhouse") | {"targeted": 0}])
+    monkeypatch.setattr(scheduler, "sources", lambda *_: [])
+    finished = threading.Event()
+    monkeypatch.setattr(scheduler, "release_memory", finished.set)
+    scheduler.ScanManager().start_scan(ScanTriggerRequest(filters=ScanFilters()))
+    assert finished.wait(5)
+    with db.db_session() as conn:
+        assert conn.execute("SELECT status FROM scan_runs").fetchone()["status"] == "completed"
+        job = conn.execute("SELECT role, description FROM jobs").fetchone()
+    assert job["role"].strip() == "Graduate Engineer" and job["description"].endswith("\U0001f600")
+
+
+def test_scans_with_the_same_search_share_what_they_learn_about_titles():
+    first, again, exact = (scanner.CompiledScanFilters(ScanFilters(roles=["Nurse"], include_related_titles=related)).matcher
+                           for related in (True, True, False))
+    assert first is again and first is not exact
+
+
+def test_only_ads_in_other_places_lose_their_text(monkeypatch):
+    """A directory ad takes its text from the employer's own list, also when that list leaves out the place."""
+    link = "https://jobs.ashbyhq.com/example/"
+    own = [posting("1", url=link + "1", location="", desc="New graduates welcome"),
+           posting("2", url=link + "2", location="London, UK", desc="New graduates welcome")]
+    board_read = threading.Event()
+    monkeypatch.setitem(scanner.FETCHERS, "ashby", lambda _: board_read.set() or own)
+    directory = [posting("1", url=link + "1", desc="A summary"), posting("2", url=link + "2", desc="A summary")]
+    feed = source([]) | {"fetch": lambda: board_read.wait(5) and time.sleep(0.1) or directory}
+    result = scanner.scan_job_boards([feed, board()], set(), filters=ScanFilters(location="Brisbane, Australia"))
+    assert [(job["link"], job["description"]) for job in result["flagged"]] == [(link + "1", "New graduates welcome")]
+    assert "desc" in own[0] and "desc" not in own[1]
+
+
+@pytest.mark.parametrize("system", ["linux", "darwin", "win32"])
+def test_only_linux_is_asked_to_give_back_memory(monkeypatch, system):
+    asked = []
+    library = SimpleNamespace(mallopt=lambda *setting: asked.append(setting), malloc_trim=asked.append)
+    monkeypatch.setattr(memory, "ctypes", SimpleNamespace(CDLL=lambda _: library))
+    monkeypatch.setattr(memory, "sys", SimpleNamespace(platform=system))
+    memory.share_memory()
+    memory.release_memory()
+    assert asked == ([(memory.M_ARENA_MAX, 2), 0] if system == "linux" else [])
+
+
+def test_memory_is_given_back_after_every_scan(database, monkeypatch):
+    released = threading.Event()
+    monkeypatch.setattr(scheduler, "release_memory", released.set)
+    manager = scheduler.ScanManager()
+    manager.start_scan(ScanTriggerRequest(include_jobs=False))
+    assert released.wait(5) and not manager.get_status()["is_running"]

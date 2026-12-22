@@ -1,7 +1,10 @@
 import html
+import json
 import re
+import ssl
 import threading
 import time
+import urllib.parse
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +12,9 @@ from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, TypeVar
 
 import httpx
+from pydantic_core import from_json
+
+from app.once import once
 
 Item = TypeVar("Item")
 Query = TypeVar("Query")
@@ -107,39 +113,57 @@ def _check_destination(request: httpx.Request) -> None:
         raise DisallowedHostError(f"Refusing to contact {request.url.scheme}://{request.url.host}")
 
 
+@once
+def certificates() -> ssl.SSLContext:
+    """The certificates to trust. Loading them takes a while on a small computer, so every client shares them."""
+    return httpx.create_ssl_context()
+
+
 def board_client(**options: Any) -> httpx.Client:
     return httpx.Client(
-        headers=UA_HEADERS, timeout=httpx.Timeout(READ_SECONDS, connect=CONNECT_SECONDS),
+        headers=UA_HEADERS, timeout=httpx.Timeout(READ_SECONDS, connect=CONNECT_SECONDS), verify=certificates(),
         follow_redirects=True, max_redirects=3, event_hooks={"request": [_check_destination]}, **options,
     )
 
 
-_shared: httpx.Client | None = None
+_shared: dict[str, httpx.Client] = {}
 _shared_lock = threading.Lock()
 
 
-def shared_client() -> httpx.Client:
-    """Keep connections open between requests. Setting up a new one can take longer than the request itself."""
-    global _shared
+def shared_client(url: str) -> httpx.Client:
+    """Keep connections open between requests. Setting up a new one can take longer than the request itself.
+
+    Every site has its own client, because each request checks all the connections of the client it uses.
+    """
+    site = ".".join((urllib.parse.urlsplit(url).hostname or "").split(".")[-2:])
     with _shared_lock:
-        if _shared is None:
-            _shared = board_client(
-                limits=httpx.Limits(max_connections=100, max_keepalive_connections=60, keepalive_expiry=30),
+        if site not in _shared:
+            _shared[site] = board_client(
+                limits=httpx.Limits(max_connections=60, max_keepalive_connections=12, keepalive_expiry=30),
                 # Requests stay unrelated to each other, so no site can recognise a later one by its cookies.
                 cookies=CookieJar(DefaultCookiePolicy(allowed_domains=())),
             )
-        return _shared
+        return _shared[site]
+
+
+def unpack(text: bytes | str) -> Any:
+    """Read JSON with the parser that Pydantic brings along, which only needs half the time."""
+    try:
+        return from_json(text)
+    except ValueError:
+        # Some sites cut a text off in the middle of an emoji. The database cannot store the half that is left.
+        return json.loads(json.dumps(json.loads(text), ensure_ascii=False).encode(errors="ignore"))
 
 
 def fetch_board(url: str, timeout: float = READ_SECONDS, *, xml: bool = False, text: bool = False) -> Any:
     attempts = 3
     for attempt in range(1, attempts + 1):
         try:
-            resp = shared_client().get(url, timeout=httpx.Timeout(timeout, connect=min(timeout, CONNECT_SECONDS)))
+            resp = shared_client(url).get(url, timeout=httpx.Timeout(timeout, connect=min(timeout, CONNECT_SECONDS)))
             resp.raise_for_status()
             if text:
                 return resp.text
-            return ET.fromstring(resp.content) if xml else resp.json()
+            return ET.fromstring(resp.content) if xml else unpack(resp.content)
         except DisallowedHostError:
             raise
         except httpx.HTTPStatusError as exc:

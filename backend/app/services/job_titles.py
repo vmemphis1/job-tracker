@@ -389,12 +389,14 @@ class RoleMatcher:
             for name in names:
                 if words := read_title(name).words:
                     self.roles[words[-1]][words] = typed
+        # Most titles are still the same in the next scan.
+        self.matches = lru_cache(maxsize=65536)(self._matches)
 
     @property
     def phrases(self) -> list[str]:
         return [f" {' '.join(words)} " for options in self.roles.values() for words in options]
 
-    def matches(self, title: str) -> bool:
+    def _matches(self, title: str) -> bool:
         full = read_title(title)
         for version in (full,) if full.role is full else (full, full.role):
             for last in version.present & self.roles.keys():

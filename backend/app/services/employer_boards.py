@@ -13,7 +13,7 @@ import httpx
 
 from app.job_locations import with_country
 from app.services.australian_boards import name_places
-from app.services.board_http import IncompleteResults, board_client, fetch_board, strip_html
+from app.services.board_http import IncompleteResults, board_client, fetch_board, strip_html, unpack
 from app.services.job_details import page_description
 
 
@@ -32,7 +32,7 @@ def fetch_amazon(company: dict[str, Any]) -> list[dict]:
             job_id = str(row["id_icims"])
             locations = []
             for raw in row.get("locations") or []:
-                place = json.loads(raw) if isinstance(raw, str) else raw
+                place = unpack(raw) if isinstance(raw, str) else raw
                 locations.append(with_country(place.get("city") or "", place.get("countryIso2a")))
             try:
                 posted = datetime.strptime(row.get("posted_date") or "", "%B %d, %Y").date().isoformat()
@@ -270,9 +270,9 @@ def _read_workday(token: str, jobs: dict[str, dict]) -> None:
         requests.run(_workday_page, client, "GET", site.page)
 
         def search(filters: dict[str, list[str]], offset: int) -> dict[str, Any]:
-            return requests.run(_workday_page, client, "POST", site.api + "/jobs", headers={"Referer": site.page}, json={
+            return unpack(requests.run(_workday_page, client, "POST", site.api + "/jobs", headers={"Referer": site.page}, json={
                 "appliedFacets": filters, "offset": offset, "limit": WORKDAY_PAGE, "searchText": "",
-            }).json()
+            }).content)
 
         filters = {"locationCountry": [WORKDAY_AU]}
         learned = token not in WORKDAY_SITES

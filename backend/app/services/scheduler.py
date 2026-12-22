@@ -12,6 +12,7 @@ from app.database import (
     adzuna_credentials, db_session, employer_key, get_all_settings, load_scan_filters,
     load_setting, local_today_iso, save_setting, scan_companies, utc_now_iso,
 )
+from app.memory import release_memory
 from app.schemas import AllSettings, ScanFilters, ScanTriggerRequest, ScheduleConfig
 from app.services.lifecycle import (
     APPLIED_DEADLINE_PROTECTED_STATUSES, NEW_FINDS, OPEN_POSTINGS, archive_withdrawn,
@@ -120,7 +121,7 @@ class ScanManager:
             })
 
         thread = threading.Thread(
-            target=self._run_scan_worker,
+            target=self._run_and_clean_up,
             args=(run_id, req),
             daemon=True,
         )
@@ -141,6 +142,10 @@ class ScanManager:
             "review": "Reviewing jobs", "ai": "Assessing jobs",
         }
         self._set_phase(phase, labels[phase], completed, total)
+
+    def _run_and_clean_up(self, run_id: int, req: ScanTriggerRequest) -> None:
+        self._run_scan_worker(run_id, req)
+        release_memory()  # The scan has let go of everything it read once it returns.
 
     def _run_scan_worker(self, run_id: int, req: ScanTriggerRequest) -> None:
         log_lines: list[str] = []

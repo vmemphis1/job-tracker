@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import FRONTEND_DIST_DIR
 from app.database import db_session, init_db
+from app.memory import share_memory
 from app.services.lifecycle import clear_new_finds
 from app.schemas import ScanTriggerRequest
 from app.routers import companies, dashboard, excel, jobs, resume, scans, settings, watchlist
@@ -22,6 +23,7 @@ from app.services.program_scan import monitor
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    share_memory()
     init_db()
     with db_session() as conn:
         clear_new_finds(conn)

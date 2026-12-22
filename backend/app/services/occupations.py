@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -111,7 +111,7 @@ def _expanded(roles: Words, include_related: bool) -> Words:
     return tuple({name.casefold(): name for name in reversed([*roles, *names])}.values())[::-1]
 
 
-def expand_roles(roles: list[str], include_related: bool) -> list[str]:
+def expand_roles(roles: Sequence[str], include_related: bool) -> list[str]:
     """The roles searched for, followed by other names for the same jobs, best known first."""
     return list(_expanded(tuple(roles), include_related))
 

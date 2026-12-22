@@ -6,7 +6,7 @@ import re
 from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit
 
-from app.services.board_http import fetch_board, job_page_allowed, strip_html
+from app.services.board_http import fetch_board, job_page_allowed, strip_html, unpack
 
 
 def detail_url(link: str) -> str | None:
@@ -53,7 +53,7 @@ def _postings(data):
 def _structured_description(page: str) -> str:
     for block in re.findall(r"""<script[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>""", page, re.I | re.S):
         try:
-            data = json.loads(block)
+            data = unpack(block)
         except ValueError:
             continue
         for job in _postings(data):
@@ -139,7 +139,7 @@ def _apple(page: str) -> str:
     if not payload:
         return ""
     raw, _ = json.JSONDecoder().raw_decode(payload)
-    job = json.loads(raw)["loaderData"]["jobDetails"]["jobsData"]
+    job = unpack(raw)["loaderData"]["jobDetails"]["jobsData"]
     return " ".join(strip_html(job.get(key)) for key in (
         "jobSummary", "description", "minimumQualifications", "educationAndExperience", "payAndBenefits",
     ))

@@ -12,7 +12,7 @@ from app.schemas import ScanFilters
 from app.services.australian_boards import (
     PAGEUP, SUCCESSFACTORS, directory_locations, field, pageup, pageup_board, smart_jobs, successfactors,
 )
-from app.services.board_http import board_client, fetch_board, search_in_rounds, strip_html
+from app.services.board_http import board_client, fetch_board, search_in_rounds, strip_html, unpack
 from app.services.employer_boards import workday_board
 from app.services.occupations import expand_roles
 
@@ -150,7 +150,7 @@ def adzuna(
                 response = client.get(f"https://api.adzuna.com/v1/api/jobs/{market}/search/{page}",
                                       params=params, follow_redirects=False)
                 response.raise_for_status()
-                found = response.json()
+                found = unpack(response.content)
                 jobs = [job for row in found["results"] if (job := adzuna_job(row, country, currency))]
             except Exception:
                 raise ValueError("Adzuna search unavailable. Check your credentials and request quota.") from None

@@ -9,7 +9,7 @@ import urllib.parse
 from collections import defaultdict
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any
 
 import httpx
@@ -293,12 +293,18 @@ WHY_FITS = {
 }
 
 
+@lru_cache(maxsize=2)
+def role_matcher(roles: tuple[str, ...], include_related: bool) -> RoleMatcher:
+    """Scans often repeat the same search, so they share what they learn about each title."""
+    return RoleMatcher(roles, expand_roles(roles, include_related))
+
+
 class CompiledScanFilters:
     def __init__(self, filters: ScanFilters, title_query: str = ""):
         self.filters = filters
         self.rates = ScanRates()
         self.title_terms = title_query.casefold().split()
-        self.matcher = RoleMatcher(filters.roles, expand_roles(filters.roles, filters.include_related_titles))
+        self.matcher = role_matcher(tuple(filters.roles), filters.include_related_titles)
         self.professions = industry_professions(filters.roles)
         self.locations = [query for term in filters.location.split(";") if (query := term.strip())]
         # Only these filters depend on what the full ad says.
@@ -940,6 +946,11 @@ def scan_job_boards(
             unread.discard(board)
             for entry in held.pop(board, ()):
                 consider(*entry)
+            # The text of ads in other places would take up most of the memory, and nothing reads it after this.
+            for job in postings:
+                if job["location"] and not compiled.matches_place(job["location"]):
+                    job.pop("desc", None)
+                    job.pop("markup", None)
 
     with SiteQueue(24) as queue:
         with SiteQueue(workers) as listings:
