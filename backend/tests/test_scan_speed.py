@@ -5,7 +5,7 @@ import time
 import weakref
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -17,7 +17,7 @@ from app import memory, pages_first
 from app.job_locations import read_places
 from app.once import once
 from app.schemas import ScanFilters, ScanTriggerRequest
-from app.services import board_http, scanner, scheduler
+from app.services import board_http, program_scan, scanner, scheduler
 from app.services.detail_cache import DetailCache
 from app.services.site_queue import SiteQueue
 from tests.test_discovery import posting, source
@@ -432,6 +432,29 @@ def test_a_scan_steps_aside_while_a_page_is_loading(monkeypatch):
     assert time.monotonic() - began < 0.05
 
 
+def test_a_slow_request_holds_up_a_scan_only_once(monkeypatch):
+    """The interface keeps asking how the scan is going, also while an AI service takes its time to answer."""
+    monkeypatch.setattr(pages_first, "LONGEST_PAUSE", 0.3)
+    with ThreadPoolExecutor(1) as pool, pages_first.page_loading():
+        time.sleep(0.35)
+        with pages_first.page_loading():
+            waiting = pool.submit(pages_first.step_aside)
+            time.sleep(0.05)
+            assert not waiting.done()
+        began = time.monotonic()
+        waiting.result(5)
+        assert time.monotonic() - began < 0.15
+
+
+def test_a_scan_waits_for_every_page_that_is_loading():
+    with ThreadPoolExecutor(1) as pool, pages_first.page_loading():
+        with pages_first.page_loading():
+            waiting = pool.submit(pages_first.step_aside)
+        time.sleep(0.1)
+        assert not waiting.done()
+    waiting.result(5)
+
+
 def test_a_page_that_reads_a_job_site_does_not_wait_for_itself(monkeypatch):
     client = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"jobs": []})))
     monkeypatch.setattr(board_http, "shared_client", lambda _: client)
@@ -444,12 +467,26 @@ def test_a_page_that_reads_a_job_site_does_not_wait_for_itself(monkeypatch):
     assert paused_for(lambda: board_http.fetch_board(link) and None) >= 0.2
 
 
+def test_checking_the_watchlist_does_not_wait_for_its_own_page(monkeypatch):
+    """The button for this keeps its request open until the check is done."""
+    marks = []
+    monkeypatch.setitem(scanner.FETCHERS, "ashby", lambda _: marks.append(pages_first.for_page.get()) or [])
+    row = {"id": 1, "company": "Example", "program": "Data Science Graduate Program", "status": "Watching",
+           "link": "https://example.org/graduates", "posting_link": None}
+    check = lambda: program_scan.collect([row], [board()], None, set(), date.today())
+    with pages_first.page_loading():
+        check()
+    check()
+    assert marks == [True, False]
+
+
 def test_every_request_to_the_app_pauses_the_scans(database, monkeypatch):
     from app import main
     from app.routers import scans
 
-    loading = []
-    monkeypatch.setattr(scans.scan_manager, "get_status", lambda: loading.append(pages_first._loading) or {})
+    seen = []
+    status = lambda: seen.append((len(pages_first._loading), pages_first.for_page.get())) or {}
+    monkeypatch.setattr(scans.scan_manager, "get_status", status)
     client = TestClient(main.app, base_url="http://127.0.0.1:8000")
     assert client.get("/api/scans/status").status_code == 200
-    assert loading == [1] and pages_first._loading == 0
+    assert seen == [(1, True)] and not pages_first._loading

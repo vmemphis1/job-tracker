@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures as cf
 from datetime import date, datetime, timedelta, timezone
 import logging
 import re
@@ -10,6 +9,7 @@ import threading
 
 from app.database import db_session, employer_key, load_scan_filters, load_setting, save_setting, scan_companies, utc_now_iso
 from app.job_locations import parse_job_locations
+from app.pages_first import helpers
 from app.schemas import ProgramFilters, ScanFilters, SearchScope, WatchlistSuggestion
 from app.services.program_matching import location_match, match_kind
 from app.services import discovery, program_directories as directories, programs
@@ -146,7 +146,7 @@ def collect(rows, companies, filters, avoided, today, options: ProgramFilters | 
             and location_match(filters, "Australia")):
         directory_urls.append(programs.COMMERCE)
 
-    with cf.ThreadPoolExecutor(max_workers=8) as pool:
+    with helpers(8) as pool:
         directory_pending = {pool.submit(directories.read, url, today): url for url in directory_urls}
         feed = pool.submit(discovery.searchtern) if forecasts or programs.COMMERCE in directory_urls else None
         pages_pending = {pool.submit(programs.page, url): p for url, p in pages.items()}

@@ -7,7 +7,6 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, TypeVar
 
@@ -15,7 +14,7 @@ import httpx
 from pydantic_core import from_json
 
 from app.once import once
-from app.pages_first import for_page, step_aside
+from app.pages_first import helpers, step_aside
 
 Item = TypeVar("Item")
 Query = TypeVar("Query")
@@ -182,8 +181,7 @@ def fetch_board(url: str, timeout: float = READ_SECONDS, *, xml: bool = False, t
 
 def in_parallel(task: Callable[[Item], Result], items: Sequence[Item], workers: int = 6) -> list[Result]:
     """Make a few requests to one site at the same time and return the results in order."""
-    size = max(1, min(workers, len(items)))
-    with ThreadPoolExecutor(size, initializer=for_page.set, initargs=(for_page.get(),)) as pool:
+    with helpers(max(1, min(workers, len(items)))) as pool:
         return list(pool.map(task, items))
 
 
