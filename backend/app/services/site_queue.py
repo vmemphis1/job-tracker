@@ -7,6 +7,8 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Hashable
 from typing import Any
 
+from app.pages_first import step_aside
+
 
 class SiteQueue:
     """Each site has its own line, so a slow site never holds up the others.
@@ -37,6 +39,7 @@ class SiteQueue:
                 self._active[site] -= 1
                 return
             future, task, args = self._waiting[site].popleft()
+        step_aside()
         try:
             future.set_result(task(*args))
         except BaseException as exc:  # noqa: BLE001

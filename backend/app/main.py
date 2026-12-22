@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from app.config import FRONTEND_DIST_DIR
 from app.database import db_session, init_db
 from app.memory import share_memory
+from app.pages_first import page_loading
 from app.services.lifecycle import clear_new_finds
 from app.schemas import ScanTriggerRequest
 from app.routers import companies, dashboard, excel, jobs, resume, scans, settings, watchlist
@@ -53,6 +54,12 @@ LOCAL_ORIGINS = {
 EXTRA_HOSTS = [h.strip() for h in os.environ.get("EXTRA_ALLOWED_HOSTS", "").split(",") if h.strip()]
 LOCAL_ORIGINS |= {f"http://{host}:8000" for host in EXTRA_HOSTS}
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+@app.middleware("http")
+async def pause_scans(request: Request, call_next):
+    with page_loading():
+        return await call_next(request)
 
 
 @app.middleware("http")

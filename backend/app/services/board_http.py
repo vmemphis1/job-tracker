@@ -15,6 +15,7 @@ import httpx
 from pydantic_core import from_json
 
 from app.once import once
+from app.pages_first import for_page, step_aside
 
 Item = TypeVar("Item")
 Query = TypeVar("Query")
@@ -160,6 +161,9 @@ def fetch_board(url: str, timeout: float = READ_SECONDS, *, xml: bool = False, t
     for attempt in range(1, attempts + 1):
         try:
             resp = shared_client(url).get(url, timeout=httpx.Timeout(timeout, connect=min(timeout, CONNECT_SECONDS)))
+            # The answer has been read. Its stream refers back to it, which would keep every list in memory for longer.
+            resp.stream = httpx.ByteStream(b"")
+            step_aside()
             resp.raise_for_status()
             if text:
                 return resp.text
@@ -178,7 +182,8 @@ def fetch_board(url: str, timeout: float = READ_SECONDS, *, xml: bool = False, t
 
 def in_parallel(task: Callable[[Item], Result], items: Sequence[Item], workers: int = 6) -> list[Result]:
     """Make a few requests to one site at the same time and return the results in order."""
-    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(items)))) as pool:
+    size = max(1, min(workers, len(items)))
+    with ThreadPoolExecutor(size, initializer=for_page.set, initargs=(for_page.get(),)) as pool:
         return list(pool.map(task, items))
 
 

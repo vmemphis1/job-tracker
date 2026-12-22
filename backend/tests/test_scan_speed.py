@@ -1,6 +1,8 @@
 """Things that keep a scan quick, and what must stay true while they do."""
+import gc
 import threading
 import time
+import weakref
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -8,9 +10,10 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from app import database as db
-from app import memory
+from app import memory, pages_first
 from app.job_locations import read_places
 from app.once import once
 from app.schemas import ScanFilters, ScanTriggerRequest
@@ -389,3 +392,64 @@ def test_memory_is_given_back_after_every_scan(database, monkeypatch):
     manager = scheduler.ScanManager()
     manager.start_scan(ScanTriggerRequest(include_jobs=False))
     assert released.wait(5) and not manager.get_status()["is_running"]
+
+
+def test_answers_do_not_keep_each_other_in_memory(monkeypatch):
+    """Lists take up a lot of memory, so each one must be gone as soon as it has been read."""
+    answers = []
+
+    def respond(request):
+        return httpx.Response(200, json={"jobs": []})
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    get = client.get
+    monkeypatch.setattr(client, "get", lambda *args, **options: answers.append(weakref.ref(answer := get(*args, **options))) or answer)
+    monkeypatch.setattr(board_http, "shared_client", lambda _: client)
+    gc.disable()
+    try:
+        assert board_http.fetch_board("https://api.lever.co/v0/postings/example") == {"jobs": []}
+        assert [answer() for answer in answers] == [None]
+    finally:
+        gc.enable()
+
+
+def paused_for(work):
+    """How long some background work takes while a page is loading for 0.2 seconds."""
+    with ThreadPoolExecutor(1) as pool, pages_first.page_loading():
+        began = time.monotonic()
+        waiting = pool.submit(lambda: work() or time.monotonic() - began)
+        time.sleep(0.2)
+    return waiting.result(5)
+
+
+def test_a_scan_steps_aside_while_a_page_is_loading(monkeypatch):
+    assert 0.2 <= paused_for(pages_first.step_aside) < 0.6
+    # Something slow, such as an AI service, does not hold up a scan for long.
+    monkeypatch.setattr(pages_first, "LONGEST_PAUSE", 0.05)
+    assert paused_for(pages_first.step_aside) < 0.19
+    began = time.monotonic()
+    pages_first.step_aside()
+    assert time.monotonic() - began < 0.05
+
+
+def test_a_page_that_reads_a_job_site_does_not_wait_for_itself(monkeypatch):
+    client = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"jobs": []})))
+    monkeypatch.setattr(board_http, "shared_client", lambda _: client)
+    link = "https://api.lever.co/v0/postings/example"
+    with pages_first.page_loading():
+        began = time.monotonic()
+        board_http.fetch_board(link)
+        board_http.in_parallel(board_http.fetch_board, [link, link])
+        assert time.monotonic() - began < 0.5
+    assert paused_for(lambda: board_http.fetch_board(link) and None) >= 0.2
+
+
+def test_every_request_to_the_app_pauses_the_scans(database, monkeypatch):
+    from app import main
+    from app.routers import scans
+
+    loading = []
+    monkeypatch.setattr(scans.scan_manager, "get_status", lambda: loading.append(pages_first._loading) or {})
+    client = TestClient(main.app, base_url="http://127.0.0.1:8000")
+    assert client.get("/api/scans/status").status_code == 200
+    assert loading == [1] and pages_first._loading == 0

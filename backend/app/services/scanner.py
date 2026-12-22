@@ -16,6 +16,7 @@ import httpx
 
 from app.database import employer_key, local_today_iso
 from app.job_locations import parse_job_locations, read_places, with_country
+from app.pages_first import step_aside
 from app.schemas import ScanFilters
 from app.services.australian_boards import PAGEUP, name_places, pageup, pageup_reference
 from app.services.board_http import (
@@ -334,6 +335,7 @@ class CompiledScanFilters:
         return self._places[location]
 
     def matches_posting(self, job: dict[str, Any]) -> bool:
+        step_aside()
         return self.matches_place(job.get("location", "")) and self.matches_role(job)
 
     @property
@@ -936,6 +938,7 @@ def scan_job_boards(
         if not feed:
             official.update((prefix + str(job["id"]), job) for job in postings)
         for number, job in enumerate(postings):
+            step_aside()
             ref = board_reference(job["url"]) if feed else None
             entry = ((*rank, number), company, job, ref)
             if ref and ref[:2] in unread:

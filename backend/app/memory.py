@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ctypes
-import gc
 import sys
 from typing import Any
 
@@ -22,6 +21,5 @@ def share_memory() -> None:
 
 
 def release_memory() -> None:
-    gc.collect()  # The parts of a finished scan refer to each other, which would keep all of its job lists for longer.
     if linux := allocator():
         linux.malloc_trim(0)
