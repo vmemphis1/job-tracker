@@ -17,18 +17,6 @@ LISTING_STATUSES = ("Not started", "Closed", "Skipped", "Not for me")
 APPLIED_DEADLINE_PROTECTED_STATUSES = ("Applied", "Online assessment", "Interviewing", "Offer", "Rejected")
 
 
-def clear_new_finds(conn: sqlite3.Connection) -> None:
-    """Preserve application history and let the next scan rediscover unreviewed jobs."""
-    conn.execute(
-        f"UPDATE jobs SET bucket='archived', updated_at=? WHERE {NEW_FINDS} AND applied_at IS NOT NULL",
-        (utc_now_iso(),),
-    )
-    conn.execute(
-        f"DELETE FROM seen_keys WHERE kind='job' AND key IN (SELECT dedupe_key FROM jobs WHERE {NEW_FINDS})"
-    )
-    conn.execute(f"DELETE FROM jobs WHERE {NEW_FINDS}")
-
-
 def refresh_job_details(conn: sqlite3.Connection, items: list[dict], now: str) -> int:
     """Fill gaps in open listings, leaving applications and manually entered facts alone."""
     return conn.executemany(
