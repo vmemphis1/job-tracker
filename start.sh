@@ -23,7 +23,7 @@ if [[ "$MODE" == "--dev" || "$MODE" == "dev" ]]; then
 else
   # Build the interface when it is missing or an update has changed it.
   BUILD="$ROOT_DIR/frontend/dist/index.html"
-  if [[ ! -f "$BUILD" || -n "$(cd "$ROOT_DIR/frontend" && find src index.html package-lock.json vite.config.ts -newer "$BUILD" | head -n 1)" ]]; then
+  if [[ ! -f "$BUILD" || -n "$(cd "$ROOT_DIR/frontend" && find src public index.html package-lock.json vite.config.ts -newer "$BUILD" | head -n 1)" ]]; then
     echo "Building frontend bundle..."
     if ! (cd "$ROOT_DIR/frontend" && npm install && npm run build); then
       [[ -f "$BUILD" ]] || exit 1
