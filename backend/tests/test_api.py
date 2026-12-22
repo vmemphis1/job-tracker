@@ -864,7 +864,7 @@ def test_scan_reports_applications_without_duplicating_or_hiding_new_rounds(tmp_
     assert len(client.get("/api/jobs?view=applications").json()) == 2
 
 
-def test_restart_clears_only_pending_new_finds(tmp_path, monkeypatch):
+def test_restart_starts_no_scan_and_keeps_new_finds(tmp_path, monkeypatch):
     from threading import Event
     from app.services.scanner import FETCHERS
 
@@ -898,6 +898,9 @@ def test_restart_clears_only_pending_new_finds(tmp_path, monkeypatch):
             )
             conn.execute("INSERT INTO seen_keys (kind, key, first_seen_date) VALUES ('job', ?, '2026-10-01')", (key,))
     with client:
+        assert not client.get("/api/scans/status").json()["is_running"]
+        assert [run["trigger"] for run in client.get("/api/scans").json()] == ["manual"]
+        assert client.post("/api/scans/trigger", json={}).status_code == 200
         try:
             for _ in range(100):
                 status = client.get("/api/scans/status").json()
@@ -912,14 +915,15 @@ def test_restart_clears_only_pending_new_finds(tmp_path, monkeypatch):
             if not client.get("/api/scans/status").json()["is_running"]:
                 break
             time.sleep(0.01)
-        startup, previous = client.get("/api/scans").json()
-        assert startup["trigger"] == "startup" and startup["status"] == "completed"
-        assert startup["summary"]["filters"]["roles"] == ["Teacher"]
-        assert startup["summary"]["filters"]["location"] == "Brisbane"
+        latest, previous = client.get("/api/scans").json()
+        assert latest["trigger"] == "manual" and latest["status"] == "completed"
+        assert latest["summary"]["filters"]["roles"] == ["Teacher"]
+        assert latest["summary"]["filters"]["location"] == "Brisbane"
         with db.db_session() as conn:
             assert dict(conn.execute("SELECT dedupe_key, bucket FROM jobs")) == {
-                "listing": "tracked", "skipped": "new_find", "application": "tracked", "returned": "archived",
+                "pending": "new_find", "listing": "tracked", "skipped": "new_find",
+                "application": "tracked", "returned": "new_find",
             }
             assert {row[0] for row in conn.execute("SELECT key FROM seen_keys")} == {
-                "listing", "skipped", "application", "returned",
+                "pending", "listing", "skipped", "application", "returned",
             }
