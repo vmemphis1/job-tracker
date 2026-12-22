@@ -56,7 +56,7 @@ export function SourceSettingsForm() {
             {config.environment ? "Credentials supplied by the environment." :
               config.connected ? "Credentials saved." :
               <a className="link" href="https://developer.adzuna.com/signup" target="_blank" rel="noreferrer">Get API credentials</a>}
-            {" "}When enabled, Adzuna receives search terms and the country of the search.
+            {" "}When enabled, Adzuna receives search terms and the places you search in.
           </p>
           {!config.environment && (
             <div className="grid gap-4 sm:grid-cols-2">

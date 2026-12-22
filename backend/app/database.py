@@ -13,6 +13,9 @@ from app.config import DB_PATH, STARTER_COMPANIES_PATH
 from app.schemas import AllSettings, LlmConfig, ScanFilters, ScheduleConfig, SearchProfile
 from app.seed_data import default_llm_config, default_schedule_config, default_search_profile
 
+# Raise this when starter employers are added, and give the new ones this version.
+BOARD_CATALOG = 3
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -151,7 +154,7 @@ CREATE TABLE IF NOT EXISTS companies (
     name TEXT NOT NULL,
     ats TEXT NOT NULL,
     token TEXT NOT NULL,
-    sector TEXT NOT NULL DEFAULT 'Product / tech',
+    sector TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     last_scanned_at TEXT,
     last_job_count INTEGER,
@@ -172,6 +175,12 @@ CREATE TABLE IF NOT EXISTS seen_keys (
     key TEXT NOT NULL,
     first_seen_date TEXT NOT NULL,
     PRIMARY KEY (kind, key)
+);
+
+CREATE TABLE IF NOT EXISTS job_details (
+    key TEXT PRIMARY KEY,
+    detail_json TEXT NOT NULL,
+    fetched_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS scan_runs (
@@ -235,7 +244,7 @@ def init_db(db_path: Path | None = None, seed_companies: bool = True) -> None:
             count = conn.execute("SELECT COUNT(*) AS c FROM companies").fetchone()["c"]
             seeded_flag = conn.execute("SELECT 1 FROM settings WHERE key = '_companies_seeded'").fetchone()
             version = load_setting(conn, "_board_catalog").get("version", 1 if count or seeded_flag else 0)
-            if version < 2:
+            if version < BOARD_CATALOG:
                 companies = json.loads(STARTER_COMPANIES_PATH.read_text(encoding="utf-8"))
                 conn.executemany(
                     """
@@ -243,7 +252,7 @@ def init_db(db_path: Path | None = None, seed_companies: bool = True) -> None:
                     VALUES (?, ?, ?, ?, 1, ?, ?)
                     """,
                     [
-                        (c["name"], c["ats"], c["token"], c.get("sector", "Product / tech"), now, now)
+                        (c["name"], c["ats"], c["token"], c.get("sector", ""), now, now)
                         for c in companies if c.get("version", 1) > version
                     ],
                 )
@@ -251,7 +260,7 @@ def init_db(db_path: Path | None = None, seed_companies: bool = True) -> None:
                     "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('_companies_seeded', 'true', ?)",
                     (now,),
                 )
-                save_setting(conn, "_board_catalog", {"version": 2})
+                save_setting(conn, "_board_catalog", {"version": BOARD_CATALOG})
 
         if not load_setting(conn, "_employer_preferences_migrated"):
             conn.execute(
@@ -306,10 +315,16 @@ def _restrict_to_owner(path: Path) -> None:
             pass
 
 
+# Model names that Settings used to fill in. Their providers have retired them or are about to.
+OLD_MODELS = {("openai", "gpt-4o-mini"), ("anthropic", "claude-3-5-haiku-latest"), ("gemini", "gemini-2.5-flash")}
+
+
 def load_llm_config(conn: sqlite3.Connection) -> LlmConfig:
     """The AI settings including the key, for server-side use only. Never return this from the API."""
     raw = load_setting(conn, "llm_config")
     config = LlmConfig.model_validate(raw) if raw else default_llm_config()
+    if (config.provider, config.model) in OLD_MODELS and not config.base_url:
+        config = config.model_copy(update={"model": ""})
     stored_key = secret_store.get_key()
     if stored_key is None:
         return config  # No keychain: the key lives in the database.

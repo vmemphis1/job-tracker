@@ -13,18 +13,22 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import FRONTEND_DIST_DIR
 from app.database import db_session, init_db
+from app.memory import share_memory
+from app.pages_first import page_loading
 from app.services.lifecycle import clear_new_finds
 from app.schemas import ScanTriggerRequest
 from app.routers import companies, dashboard, excel, jobs, resume, scans, settings, watchlist
-from app.services.scheduler import scan_manager
+from app.services.scheduler import close_interrupted_scans, scan_manager
 from app.services.program_scan import monitor
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    share_memory()
     init_db()
     with db_session() as conn:
         clear_new_finds(conn)
+    close_interrupted_scans()
     scan_manager.start_scan(ScanTriggerRequest(), trigger="startup")
     tasks = [asyncio.create_task(scan_manager.scheduler_loop()), asyncio.create_task(monitor())]
     try:
@@ -50,6 +54,12 @@ LOCAL_ORIGINS = {
 EXTRA_HOSTS = [h.strip() for h in os.environ.get("EXTRA_ALLOWED_HOSTS", "").split(",") if h.strip()]
 LOCAL_ORIGINS |= {f"http://{host}:8000" for host in EXTRA_HOSTS}
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+@app.middleware("http")
+async def pause_scans(request: Request, call_next):
+    with page_loading():
+        return await call_next(request)
 
 
 @app.middleware("http")

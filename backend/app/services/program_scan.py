@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures as cf
 from datetime import date, datetime, timedelta, timezone
 import logging
 import re
@@ -10,12 +9,13 @@ import threading
 
 from app.database import db_session, employer_key, load_scan_filters, load_setting, save_setting, scan_companies, utc_now_iso
 from app.job_locations import parse_job_locations
+from app.pages_first import helpers
 from app.schemas import ProgramFilters, ScanFilters, SearchScope, WatchlistSuggestion
 from app.services.program_matching import location_match, match_kind
 from app.services import discovery, program_directories as directories, programs
+from app.services.job_titles import role_phrase
 from app.services.programs import Program, Window
-from app.services.scan_search import role_phrase
-from app.services.scanner import CompiledScanFilters, FETCHERS, ScanDetails, detail_request
+from app.services.scanner import CompiledScanFilters, FETCHERS, ScanDetails, detail_request, read_board
 
 _lock = threading.Lock()
 log = logging.getLogger(__name__)
@@ -146,11 +146,11 @@ def collect(rows, companies, filters, avoided, today, options: ProgramFilters | 
             and location_match(filters, "Australia")):
         directory_urls.append(programs.COMMERCE)
 
-    with cf.ThreadPoolExecutor(max_workers=8) as pool:
+    with helpers(8) as pool:
         directory_pending = {pool.submit(directories.read, url, today): url for url in directory_urls}
         feed = pool.submit(discovery.searchtern) if forecasts or programs.COMMERCE in directory_urls else None
         pages_pending = {pool.submit(programs.page, url): p for url, p in pages.items()}
-        boards_pending = {pool.submit(FETCHERS[c["ats"]], c): c for c in boards}
+        boards_pending = {pool.submit(read_board, c): c for c in boards}
         for pending, source in pages_pending.items():
             name = source.company if source else "APSJobs"
             try:
@@ -186,13 +186,12 @@ def collect(rows, companies, filters, avoided, today, options: ProgramFilters | 
                 failures.append("SearchTern")
                 live = None
         for pending, board in boards_pending.items():
-            try:
-                jobs = pending.result()
-                postings.setdefault(organisation(board["name"]), []).extend(jobs)
-            except Exception:
+            jobs, problem = pending.result()
+            postings.setdefault(organisation(board["name"]), []).extend(jobs)
+            if problem:
                 failed_boards.add(organisation(board["name"]))
                 failures.append(board["name"])
-                log.warning("Could not check board for %s", board["name"], exc_info=True)
+                log.warning("Could not check board for %s", board["name"], exc_info=problem)
 
     updates = []
     details = ScanDetails()

@@ -4,111 +4,62 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from app.job_locations import location_groups, parse_job_locations, place_key
+from app.job_locations import Place, distance, geography, parse_job_locations, place_key, reach, read_places
 
 
 def search_phrase(text: str) -> str:
     return " ".join(re.findall(r"[^\W_]+(?:\+\+|#)?", place_key(text)))
 
 
-def matches_location(location: str, query: str) -> bool:
-    requested = parse_job_locations(query)
-    if requested and any(
-        (not target.country or target.country == place.country)
-        and (not target.city or target.city == place.city)
-        and (not target.remote or place.remote)
-        for target in requested for place in parse_job_locations(location)
-    ):
+def covers(target: Place, place: Place, broad: bool = False) -> bool:
+    """Whether a posting is where the search looks: close to a town, or anywhere in a state or country.
+
+    A broad comparison also accepts an ad that only names the state or the country.
+    """
+    countries = {place.country} if place.country else {town.country for town in place.towns}
+    if target.country and target.country not in countries:
+        return False
+    if target.remote:
+        return place.remote
+    if place.remote and not place.city and place.state in (None, target.state):
+        # Remote work within the country can be done from here.
+        return bool(place.country) and place.country in {target.country, *(town.country for town in target.towns)}
+    if broad and place == Place(target.country):
+        return True
+    if not target.city:
+        return target.state in (None, place.state, *(town.state for town in place.towns))
+    if target.towns and place.towns:
+        return any(town.country == other.country and distance(town, other) <= reach(town)
+                   for town in target.towns for other in place.towns)
+    if place.city and place_key(place.city) == place_key(target.city):
+        return None in (place.state, target.state) or place.state == target.state
+    if not broad or not place.state or target.country != place.country:
+        return False
+    if not place.city:
+        return any(town.state == place.state for town in target.towns)
+    # Even small Australian towns are listed, so an unknown name is most often a suburb or an address in the capital.
+    capital = geography().largest.get((place.country, place.state))
+    return place.country == "AU" and bool(capital) and any(distance(town, capital) <= reach(capital) for town in target.towns)
+
+
+def matches_location(location: str, query: str, broad: bool = False) -> bool:
+    """Compare a posting with a search. A broad comparison also accepts ads that name no town."""
+    places = read_places(location)
+    if any(covers(target, place, broad) for target in read_places(query) for place in places):
         return True
     phrase = search_phrase(query)
-    return bool(phrase) and any(
-        f" {phrase} " in f" {search_phrase(' '.join(parts))} "
-        for parts in location_groups(location)
-    )
-
-
-# Normalize both sides. Keep word boundaries, so e.g. "AI" never matches "retail".
-ROLE_VARIANTS = (
-    (r"artificial intelligence", "ai"),
-    (r"machine learning", "ml"),
-    (r"front end", "frontend"),
-    (r"back end", "backend"),
-    (r"full stack", "fullstack"),
-    (r"grads?|graduates?", "graduate"),
-    (r"engineers?|engineering", "engineer"),
-    (r"developers?|development", "developer"),
-    (r"(analyst|scientist|researcher|designer|accountant|consultant|manager|nurse|teacher|lawyer|solicitor|officer|coordinator|pharmacist|architect)s", r"\1"),
-    (r"software developer(?: engineer)?|swe|sde|engineer software", "software engineer"),
-    (r"ai developer", "ai engineer"),
-    (r"ai ml engineer|ml ai engineer", "ai engineer ml engineer"),
-)
-ROLE_PATTERNS = [(re.compile(rf"\b(?:{pattern})\b"), replacement) for pattern, replacement in ROLE_VARIANTS]
-
-
-def role_phrase(text: str) -> str:
-    phrase = search_phrase(text)
-    for pattern, replacement in ROLE_PATTERNS:
-        phrase = pattern.sub(replacement, phrase)
-    return f" {phrase} "
-
-
-GRADUATE_TITLE = re.compile(
-    r"\b(?:grad(?:uate)?s?|university (?:hire|recruit)|campus hire|class of 20\d\d)\b", re.I,
-)
-GRADUATE_AD = re.compile(
-    r"\b(?:(?:recent|new|fresh)[- ](?:\w+ ){0,2}grad(?:uate)?s?|"
-    r"grad(?:uate)? (?:program(?:me)?|intake|scheme|role|position|opportunit(?:y|ies)|cohort)s?|"
-    r"graduates? (?:are )?(?:welcome|encouraged|invited)|recently graduated|"
-    r"(?:graduating|graduation date) (?:in |between |by |of )?(?:\w+ )?20\d\d)\b", re.I,
-)
-PROGRAM_TITLE = re.compile(
-    r"\b(?:grad(?:uate)?s? (?:program(?:me)?|scheme|intake|cohort|opportunit(?:y|ies)|rotations?)s?|"
-    r"(?:technology|tech|digital|engineering|it) grad(?:uate)?s?)\b", re.I,
-)
-ENTRY_LEVEL = re.compile(
-    r"\b(?:entry[\s‐‑–—-]*level|early[\s‐‑–—-]+careers?|junior|jr|level 1|engineer i|no (?:prior )?experience required|"
-    r"newly (?:qualified|registered|admitted|admitted to practice)|beginning teacher|transition to practice|"
-    r"trainee|first[- ]year (?:teacher|solicitor|nurse)|pre[- ]registration pharmacist|0 ?[-–] ?2 years?)\b", re.I,
-)
-SENIOR_TITLE = re.compile(r"\b(?:senior|sr\.?|staff (?:engineer|scientist|developer|designer)|principal|lead|director|head of|chief|mid[- ]level|experienced|manager|specialist nurse|nurse practitioner)\b", re.I)
-
-
-def title_phrases(title: str) -> set[str]:
-    # Keep explicit searches for a level intact, and also match titles such as
-    # "Software (New Grad) Engineer" and "Graduate – Software Engineer".
-    normalized = search_phrase(title)
-    role = re.sub(r"\b(?:new grad(?:uate)?|grad(?:uate)?|entry ?level|junior|jr)\b", " ", normalized)
-    return {f" {normalized} ", role_phrase(title), role_phrase(role)}
-
-
-def matching_experience(experience: str, title: str, description: str, years: int | None, senior: bool,
-                        include_unknown: bool = False, label: str = "") -> bool:
-    if experience == "any":
-        return True
-    graduate_title = bool(GRADUATE_TITLE.search(title))
-    entry_title = bool(ENTRY_LEVEL.search(title))
-    graduate = graduate_title or bool(GRADUATE_AD.search(description) or GRADUATE_TITLE.search(label))
-    entry = entry_title or bool(ENTRY_LEVEL.search(description) or ENTRY_LEVEL.search(label))
-    internship = bool(re.search(r"\b(?:intern(?:ship)?s?|vacationer|undergraduate|penultimate|student (?:nurse|teacher|placement))\b",
-                                f"{title} {label}", re.I))
-    experienced = years > 2 if years is not None else senior and not (graduate_title or entry_title)
-    unknown = years is None and not (experienced or graduate or entry or internship)
-    if unknown:
-        return include_unknown
-    if experience == "experienced":
-        return experienced
-    if experienced or (senior and not (graduate_title or entry_title)) or (internship and not graduate_title):
-        return False
-    return graduate or (experience == "entry_level" and (years is not None or entry))
+    return bool(phrase) and any(f" {phrase} " in f" {search_phrase(segment)} " for segment in re.split(r"[;|/\n]", location))
 
 
 CURRENCY_MARKS = {"A$": "AUD", "AU$": "AUD", "US$": "USD", "C$": "CAD", "CA$": "CAD", "NZ$": "NZD",
                   "S$": "SGD", "SG$": "SGD", "£": "GBP", "€": "EUR", "₹": "INR"}
 LOCAL_CURRENCIES = {"Australia": "AUD", "United States": "USD", "United Kingdom": "GBP", "Canada": "CAD",
                     "New Zealand": "NZD", "Singapore": "SGD", "Ireland": "EUR", "Germany": "EUR",
-                    "France": "EUR", "Netherlands": "EUR", "India": "INR"}
+                    "France": "EUR", "The Netherlands": "EUR", "Belgium": "EUR", "Austria": "EUR",
+                    "Spain": "EUR", "Italy": "EUR", "India": "INR"}
 CURRENCY_CODES = r"(?<![A-Za-z])(?:AUD|USD|GBP|EUR|CAD|NZD|SGD|INR)(?![A-Za-z])"
 CURRENCY = CURRENCY_CODES + "|" + "|".join(re.escape(mark) for mark in CURRENCY_MARKS) + r"|\$"
+CURRENCY_HINTS = ("$", "£", "€", "₹", "AUD", "USD", "GBP", "EUR", "CAD", "NZD", "SGD", "INR")
 AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d{2,8})(?:\.\d{1,2})?\s*k?"
 PAY_BAND = re.compile(
     rf"(?<![\w,.])(?P<currency>{CURRENCY})?\s*\$?\s*(?P<lower>{AMOUNT})"
@@ -129,6 +80,9 @@ class AnnualPay:
 
 
 def annual_pay_ranges(text: str, location: str, *, compensation_field: bool = False) -> Iterator[AnnualPay]:
+    capitals = text.upper()
+    if not any(hint in capitals for hint in CURRENCY_HINTS):
+        return  # Most ads name no pay, and this is much quicker than looking for an amount.
     text = re.sub(r"(?<=\d)[.\u00a0\u202f ](?=\d{3}\b)", ",", text)
     countries = {place.country for place in parse_job_locations(location)}
     local_currency = LOCAL_CURRENCIES.get(next(iter(countries)) or "") if len(countries) == 1 else None

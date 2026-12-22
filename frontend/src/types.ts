@@ -1,6 +1,7 @@
 export type Priority = "A" | "B" | "C";
 export type JobBucket = "tracked" | "new_find" | "archived";
-export type AtsType = "greenhouse" | "lever" | "ashby" | "smartrecruiters" | "personio";
+export type AtsType =
+  | "greenhouse" | "lever" | "ashby" | "smartrecruiters" | "personio" | "workday" | "pageup" | "amazon" | "atlassian" | "virgin";
 
 export const ACTIVE_APPLICATION_STATUSES = [
   "Shortlisted",
@@ -148,7 +149,7 @@ export interface Company {
   targeted: boolean;
   id: number;
   name: string;
-  ats: AtsType | "amazon" | "atlassian" | "virgin" | "workday";
+  ats: AtsType;
   token: string;
   sector: string;
   enabled: boolean;
@@ -260,6 +261,8 @@ export interface ScanRun {
       summary_only?: number;
       avoided?: number;
       experience: number;
+      /** Jobs left out by experience because their ads do not say what they need. */
+      unclear?: number;
       pay: number;
     };
     applied_matches?: Array<{
@@ -325,7 +328,7 @@ export interface DashboardData {
   recent_new_finds: Array<Partial<Job> & { id: number; company: string; role: string; priority: Priority }>;
   watchlist_highlights: Array<Partial<WatchlistItem> & { id: number; company: string; program: string; priority: Priority }>;
   has_imported: boolean;
-  last_scan: ScanRun | null;
+  last_scan: Pick<ScanRun, "id" | "started_at"> | null;
   scan_status: ScanStatus;
   schedule_enabled: boolean;
   llm_enabled: boolean;

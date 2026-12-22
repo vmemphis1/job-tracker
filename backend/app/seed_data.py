@@ -8,14 +8,7 @@ def default_search_profile() -> SearchProfile:
 
 
 def default_llm_config() -> LlmConfig:
-    return LlmConfig(
-        enabled=False,
-        provider="openai",
-        base_url="",
-        model="gpt-4o-mini",
-        api_key="",
-        auto_assess_new_finds=False,
-    )
+    return LlmConfig()
 
 
 def default_schedule_config() -> ScheduleConfig:

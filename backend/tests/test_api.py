@@ -803,6 +803,22 @@ def test_source_upgrade_respects_previous_choices(tmp_path: Path, monkeypatch) -
     assert len(client.get("/api/companies/preferences").json()) == 2
 
 
+def test_new_starter_employers_are_added_once_to_an_existing_list(tmp_path: Path, monkeypatch) -> None:
+    client = _make_client(tmp_path, monkeypatch)
+
+    def names():
+        db.init_db(tmp_path / "api_test.db")
+        return {company["name"] for company in client.get("/api/companies").json()}
+
+    with db.db_session() as conn:
+        conn.execute("DELETE FROM companies WHERE ats='pageup' OR name='Optiver'")
+        db.save_setting(conn, "_board_catalog", {"version": 2})
+    assert {"Calvary Health Care", "Adobe"} <= names() and "Optiver" not in names()
+    with db.db_session() as conn:
+        conn.execute("DELETE FROM companies WHERE name='Calvary Health Care'")
+    assert "Calvary Health Care" not in names()
+
+
 def test_scan_reports_applications_without_duplicating_or_hiding_new_rounds(tmp_path: Path, monkeypatch) -> None:
     from app.schemas import ScanFilters, ScanTriggerRequest
     from app.services.scanner import FETCHERS

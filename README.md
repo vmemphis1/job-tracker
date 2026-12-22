@@ -27,7 +27,7 @@ Most job trackers are passive CRUD tables—you still have to find roles manuall
 
 Filter the Applications table by location, stage, or search term. Select **Rejected** in the stage filter to view rejected applications.
 
-Click a role to open the **Job Inspector**, edit details such as its closing date or pay, read the saved job description, or run an optional AI fit assessment.
+Click a role to open the **Job Inspector**, edit details such as its closing date or pay, read the job description, or run an optional AI fit assessment. If the scan only saved a summary of the ad, opening the job loads the full text.
 
 ![Applications Table and Slide-Over Job Inspector](docs/screenshots/applications-drawer.png)
 
@@ -66,13 +66,15 @@ Use **Run Scan** on the **Scans** page to check employer boards. You can also se
 
 Set optional role, experience, location, and pay filters on **Scans**. **Run Scan** saves the filters and starts a scan. **Save Filters** updates the filters used by the sidebar and automatic schedule without starting a scan.
 
-Scans read the full ad from the board or a supported employer page before checking experience, graduate streams and pay. When only a summary is available, Run History shows how many matches used summaries. Later scans retry incomplete open listings without changing your applications.
+Scans read the full ad from the board or a supported employer page before checking experience, graduate streams and pay. A search without an experience level or a minimum pay does not depend on the full ad, so it only downloads up to 400 ads per scan where each one needs its own request, and stops a few seconds after it has read the last job list. The rest load when you open the job or during a later scan. Ads are kept for three days, so the next scan does not download them again. Run History shows how many jobs were checked without the full ad.
+
+A site that does not respond is skipped after a short wait, and the rest of the scan carries on. If the app closes during a scan, Run History shows that the scan did not finish. A scheduled scan that was missed because the computer was asleep starts when it wakes up.
 
 Choose a suggested occupation or enter a custom role. Press Enter to add another role or location. Paste roles on separate lines or separated by commas. Separate locations with new lines or semicolons so that `London, UK` stays together. A match needs one of the roles, one of the locations and every other active filter. Leave a field blank to search without that restriction.
 
-- **Roles** includes equivalent titles. **Include related job titles** adds specialisations and nearby roles, such as structural engineering for civil engineers. Graduate programs can also match a discipline listed in their department or available description.
-- **Graduate** looks for a graduate signal in the job title, employer metadata, description or directory category. **Graduate or entry-level** also allows signals such as newly qualified, beginning teacher and junior, or a stated requirement of two years or less. Both exclude clear requirements above two years. **Include unclear experience requirements** admits postings with no clear level. Roles rejected by these filters can qualify in a later scan.
-- **Locations** suggests cities with their countries, country names and Remote. Free text is also accepted.
+- **Roles** knows the different names that Australian employers use for a job, in every profession. A search for Registered Nurse also finds RN, staff nurse and theatre nurse. A search for one specialisation, such as Theatre Nurse, only finds that one. You can also enter a whole field, such as Healthcare, Trades or Hospitality. **Include related job titles** adds nearby roles, such as structural engineering for civil engineers. Graduate programs can also match a discipline listed in their department or available description.
+- **Graduate** looks for a graduate signal in the job title, employer metadata, description or directory category. **Graduate or entry-level** also allows signals such as newly qualified, beginning teacher and junior, or a stated requirement of two years or less. Jobs that people often start without experience, such as kitchen hand or retail assistant, count as entry level unless the ad asks for experience. Both exclude clear requirements above two years. **Include unclear experience requirements** admits postings with no clear level. Run History shows how many jobs were left out because their ads do not say, and can scan again with them included. Roles rejected by these filters can qualify in a later scan.
+- **Locations** suggests towns, states, countries and Remote. A town also finds jobs nearby, within 50 km of a city of a million people, 35 km of a city of 200,000 and 25 km of anywhere smaller. Free text is also accepted.
 - **Minimum annual pay** compares the top of the advertised range with your minimum. Foreign salaries use approximate [ECB reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html), refreshed on demand every 24 hours. Run History shows the rate date. If a refresh fails, scans reuse the last successful rates. Without cached rates, the unclear pay option applies. Job details keep the original advertised amount.
 - **AI Assess Fit** is available in job details if you enable AI. Profile information is used for assessment after discovery. Search and occupation suggestions work without an AI provider.
 
@@ -80,17 +82,23 @@ Run History shows the number of postings checked, the number matching role and l
 
 ### Search coverage
 
-**Settings → Sources** controls additional public sources and automatic discovery of employer boards. Public sources work without credentials. These include Queensland Smart Jobs, SA Health, the Tasmanian Government, Monash University and CPB Contractors through PageUp, ANZ and EY through SuccessFactors, and the [Simplify](https://github.com/SimplifyJobs/New-Grad-Positions), [SearchTern](https://github.com/KSaifStack/SearchTern-Listings) and [Workopia](https://github.com/workopia/Australia-Graduate-Jobs) directories. Australian sources run for Australian or unrestricted searches and when the country is unclear. Queensland Smart Jobs searches by keyword with a budget of 12 pages or one page per term, whichever is larger.
+**Settings → Sources** controls additional public sources and automatic discovery of employer boards. Public sources work without credentials. These include Queensland Smart Jobs, SA Health, the Tasmanian Government, Monash University and CPB Contractors through PageUp, ANZ and EY through SuccessFactors, and the [Simplify](https://github.com/SimplifyJobs/New-Grad-Positions), [SearchTern](https://github.com/KSaifStack/SearchTern-Listings) and [Workopia](https://github.com/workopia/Australia-Graduate-Jobs) directories. Australian sources run for Australian or unrestricted searches and when the country is unclear. Scans read every current ad on Queensland Smart Jobs in the regions near your locations, and skip it when all your locations are in other states.
 
-Scans can verify up to five additional employer boards per run. A recognised Greenhouse, Lever, Ashby or SmartRecruiters link must point to a job returned by that employer’s public board. Verified boards are saved for future scans. **Employers** continues to show only your favourites and avoided employers. Matching favourites go to Job Listings and other matches go to New Finds. An avoided employer is skipped.
+The starter list has 182 employers. Besides technology and finance, it covers hospitals, aged care, schools, universities, councils, shops, logistics, mining and construction in Australia. New starter employers are added when you update the app, and employers you removed or avoided stay that way.
 
-**Adzuna** is optional. [Register for API credentials](https://developer.adzuna.com/signup) and enter both values under **Settings → Sources**. With credentials configured and additional sources enabled, scans send search terms to the [Adzuna Jobs API](https://developer.adzuna.com/docs/search) for supported markets. Each term requests up to 50 recent ads per market. Unspecified locations default to Australia for Adzuna. Searches use Australia, Canada, France, Germany, India, the Netherlands, New Zealand, the UK or the US where selected. Predicted salaries are ignored. [Adzuna usage terms](https://developer.adzuna.com/docs/terms_of_service) apply.
+Scans can verify up to 15 additional employer boards per run, and read them in the same scan. A recognised Greenhouse, Lever, Ashby, SmartRecruiters or Workday link must point to a job returned by that employer’s public board. Up to five of the 15 can be Workday sites, and only when the ad is in Australia. Verified boards are saved for future scans. A board that did not list the job is checked again after three days. **Employers** continues to show only your favourites and avoided employers. Matching favourites go to Job Listings and other matches go to New Finds. An avoided employer is skipped.
 
-Coverage is limited to connected sources. The Amazon and Workday connectors currently cover Australian vacancies. The SEEK employer board lists jobs at SEEK itself. Scans do not search the entire SEEK marketplace. Directories and paged search results can omit live jobs and contain older ads. Only complete, successful board snapshots and known closing dates retire saved postings. Run History reports source failures.
+To add an employer yourself, open **Employers → Add Employer** and paste the link to its job board or to one of its ads. This works for Greenhouse, Lever, Ashby, SmartRecruiters, Personio, Workday and PageUp.
 
-Occupation data is adapted from the Australian Bureau of Statistics [OSCA 2024 v1.0 occupation index](https://www.abs.gov.au/statistics/classifications/osca-occupation-standard-classification-australia/2024-version-1-0/data-downloads), © Commonwealth of Australia, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The offline index groups principal titles, alternatives and specialisations by occupation code. Rebuild with `python backend/scripts/build_occupations.py path/to/index.xlsx` in the backend environment. Additional recruitment terms and matching rules are maintained separately in `occupations.py` and `scan_search.py`.
+**Adzuna** is optional. [Register for API credentials](https://developer.adzuna.com/signup) and enter both values under **Settings → Sources**. With credentials configured and additional sources enabled, scans send search terms and the searched town or state to the [Adzuna Jobs API](https://developer.adzuna.com/docs/search) for supported markets. A scan makes about 20 requests of up to 50 ads each, shared between the search terms and markets, and continues to later pages where a term has more ads. Unspecified locations default to Australia for Adzuna. Searches use Australia, Austria, Belgium, Canada, France, Germany, India, Italy, the Netherlands, New Zealand, Singapore, Spain, the UK or the US where selected. Predicted salaries are ignored. [Adzuna usage terms](https://developer.adzuna.com/docs/terms_of_service) apply.
 
-- **Optional AI Fit Summaries**: Works out of the box with deterministic rule-based scoring and zero API keys. Optionally connect **OpenAI**, **Anthropic**, **Google Gemini**, or any **OpenAI-compatible / local Ollama** endpoint to generate tailored *"Why it fits"*, *"Watch-outs"*, Priority, and Fit ratings against your Candidate Profile.
+Coverage is limited to connected sources. The Amazon and Workday connectors cover vacancies in Australia. The job lists of Workday and Queensland Smart Jobs take the longest to read, so scans reuse them for two hours. The SEEK employer board lists jobs at SEEK itself. Scans do not search the entire SEEK marketplace. Directories and paged search results can omit live jobs and contain older ads. If a job list can only be read in part, the scan still shows the jobs it found. Only complete, successful board snapshots and known closing dates retire saved postings. Run History reports source failures.
+
+Occupation data is adapted from the Australian Bureau of Statistics [OSCA 2024 v1.0 occupation index](https://www.abs.gov.au/statistics/classifications/osca-occupation-standard-classification-australia/2024-version-1-0/data-downloads), © Commonwealth of Australia, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The offline index groups principal titles, alternatives and specialisations by occupation code. Rebuild with `python backend/scripts/build_occupations.py path/to/index.xlsx` in the backend environment. The names employers use for each job are maintained separately in `occupation_terms.py`, and the rules for titles and experience in `job_titles.py` and `experience.py`.
+
+Place names come from [GeoNames](https://www.geonames.org), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). `australian_places.json` adds smaller Australian towns from GeoNames, along with regions and work areas such as the Hunter Valley and Port Botany that were placed by hand. Rebuild it with `python backend/scripts/build_places.py` in the backend environment.
+
+- **Optional AI Fit Summaries**: Works out of the box with deterministic rule-based scoring and zero API keys. Optionally connect **OpenAI**, **Anthropic**, **Google Gemini**, or any **OpenAI-compatible / local Ollama** endpoint to generate tailored *"Why it fits"*, *"Watch-outs"*, Priority, and Fit ratings against your Candidate Profile. Leave the model name blank to use the recommended model.
 
 ---
 
@@ -122,6 +130,8 @@ Double-click **`start.command`** in the project folder. It starts the local serv
 ./start.sh
 ```
 Open **http://127.0.0.1:8000**.
+
+Both of these build the interface again when its files have changed, so they stay up to date after you pull new code.
 
 **Development mode (hot-reload frontend + backend):**
 ```bash
@@ -195,7 +205,8 @@ Job Tracker runs on your machine, but other websites open in your browser can st
 - refuses any request that changes data (`POST`, `PUT`, `PATCH`, `DELETE`) from another website's origin, so a page cannot import a workbook, delete jobs or start a scan;
 - serves only files inside `frontend/dist`;
 - treats AI keys as write-only, stores them in the system keychain, and sends the Gemini key in a header rather than the URL;
-- restricts board requests and redirects to HTTPS on approved job sites, including the specific Workday tenants in the catalog, and escapes user-supplied board tokens in URLs.
+- restricts board requests and redirects to HTTPS on approved job sites, allows only career pages and job lists on Workday, and escapes user-supplied board tokens in URLs;
+- sends an AI key only to the provider it was entered for;
 - accepts Excel uploads of up to 20 MB and keeps the database file readable only by your user.
 
 ---
@@ -204,7 +215,7 @@ Job Tracker runs on your machine, but other websites open in your browser can st
 
 - **Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4, Lucide Icons
 - **Backend**: FastAPI, Uvicorn, Pydantic v2, `httpx`, `openpyxl`, SQLite (WAL mode)
-- **Employer sources** include Greenhouse, Lever, Ashby, SmartRecruiters, Personio, Amazon Jobs, Atlassian, Virgin Australia and selected Workday sites. The starter catalog is in `backend/app/starter_companies.json`.
+- **Employer sources** include Greenhouse, Lever, Ashby, SmartRecruiters, Personio, Workday, PageUp, Amazon Jobs, Atlassian and Virgin Australia. The starter catalog is in `backend/app/starter_companies.json`.
 
 ```text
 job-tracker/

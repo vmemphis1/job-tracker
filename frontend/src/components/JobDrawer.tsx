@@ -29,14 +29,38 @@ export function JobDrawer({ job, llmEnabled, onClose, onUpdated, onDeleted }: Pr
   const [assessing, setAssessing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showDesc, setShowDesc] = useState(false);
+  const [description, setDescription] = useState<string | null>(null);
 
   useEffect(() => {
     if (job) {
       setForm({ ...job });
       setError(null);
-      setShowDesc(false);
     }
   }, [job]);
+
+  useEffect(() => {
+    if (!job) return;
+    let current = true;
+    setDescription(null);
+    setShowDesc(false);
+    api
+      .openJob(job.id)
+      .then((full) => {
+        if (!current) return;
+        setDescription(full.description);
+        // The ad can add details such as pay. Anything typed in the meantime stays.
+        setForm((form) => ({
+          ...full,
+          ...Object.fromEntries(Object.entries(form).filter(([key, value]) => value !== job[key as keyof Job])),
+        }));
+      })
+      .catch(() => {
+        if (current) setDescription("");
+      });
+    return () => {
+      current = false;
+    };
+  }, [job?.id]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -140,14 +164,7 @@ export function JobDrawer({ job, llmEnabled, onClose, onUpdated, onDeleted }: Pr
         {/* Header */}
         <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-6 py-4">
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-
-              <span className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                {drawerLabel}
-              </span>
-              {job.source === "Adzuna" ? <AdzunaLink link={job.link} /> : job.source && <span className="text-xs text-slate-400">· {job.source}</span>}
-            </div>
-            <h2 className="mt-1 truncate text-lg font-semibold text-slate-900">{form.role || job.role}</h2>
+            <h2 className="truncate text-lg font-semibold text-slate-900">{form.role || job.role}</h2>
             <p className="text-sm font-medium text-slate-600">{form.company || job.company}</p>
           </div>
           <div className="flex items-center gap-1.5">
@@ -194,7 +211,7 @@ export function JobDrawer({ job, llmEnabled, onClose, onUpdated, onDeleted }: Pr
               <button
                 onClick={handleAiAssess}
                 disabled={assessing}
-                title="Generate tailored fit & watch-out summary"
+                title="Compare this job with your Candidate Profile"
                 className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {assessing ? (
@@ -205,7 +222,9 @@ export function JobDrawer({ job, llmEnabled, onClose, onUpdated, onDeleted }: Pr
                 AI Assess Fit
               </button>
             )}
-            <div className="ml-auto flex items-center gap-3 text-xs text-slate-500">
+            <div className="ml-auto flex flex-wrap items-center gap-3 text-xs text-slate-500">
+              <span>{drawerLabel}</span>
+              {job.source === "Adzuna" ? <AdzunaLink link={job.link} /> : job.source && <span>{job.source}</span>}
               {job.found_date && (
                 <span className="inline-flex items-center gap-1">
                   <Calendar className="h-3.5 w-3.5" /> Found {formatShortDate(job.found_date)}
@@ -274,7 +293,6 @@ export function JobDrawer({ job, llmEnabled, onClose, onUpdated, onDeleted }: Pr
               <input
                 value={form.track || ""}
                 onChange={(e) => setField("track", e.target.value)}
-                placeholder="SWE, AI / ML, Quant & Finance..."
                 className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
               />
             </div>
@@ -283,7 +301,6 @@ export function JobDrawer({ job, llmEnabled, onClose, onUpdated, onDeleted }: Pr
               <input
                 value={form.level || ""}
                 onChange={(e) => setField("level", e.target.value)}
-                placeholder="Graduate, Entry, Open level..."
                 className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none"
               />
             </div>
@@ -323,19 +340,20 @@ export function JobDrawer({ job, llmEnabled, onClose, onUpdated, onDeleted }: Pr
             </div>
           </div>
 
-          {/* Cached description */}
-          {job.description && (
+          {description !== "" && (
             <div className="rounded-xl border border-slate-200 bg-slate-50/70">
               <button
                 onClick={() => setShowDesc((v) => !v)}
+                disabled={description === null}
+                aria-expanded={showDesc}
                 className="flex w-full items-center justify-between px-4 py-2.5 text-xs font-medium text-slate-700"
               >
-                <span>Cached job description ({job.description.length.toLocaleString()} chars)</span>
-                <span className="text-blue-600">{showDesc ? "Hide" : "Expand"}</span>
+                <span>Job description</span>
+                <span className="text-blue-600">{description === null ? "Loading…" : showDesc ? "Hide" : "Show"}</span>
               </button>
               {showDesc && (
                 <div className="max-h-72 overflow-y-auto border-t border-slate-200 px-4 py-3 text-xs leading-relaxed text-slate-700 whitespace-pre-wrap">
-                  {job.description}
+                  {description}
                 </div>
               )}
             </div>

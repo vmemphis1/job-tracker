@@ -88,6 +88,8 @@ export const api = {
     );
   },
   getJob: (id: number) => request<Job>('/api/jobs/' + id),
+  /** A job with its description, which lists leave out. */
+  openJob: (id: number) => request<Job>(`/api/jobs/${id}/open`, { method: "POST" }),
   // Jobs
   listJobs: (params: {
     bucket?: string;
@@ -161,11 +163,11 @@ export const api = {
   saveEmployerPreference: (
     name: string,
     preference: EmployerPreference["preference"] | null,
-    board?: Pick<Company, "ats" | "token">,
+    board_link = "",
   ) =>
     request<void>("/api/companies/preferences", {
       method: "PUT",
-      body: JSON.stringify({ name, preference, board }),
+      body: JSON.stringify({ name, preference, board_link }),
     }),
 
   testCompany: (id: number) =>

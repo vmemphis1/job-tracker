@@ -90,9 +90,11 @@ def _with_saved_key(conn, config: LlmConfig) -> LlmConfig:
     """A blank key in a request means "keep the saved key", unless the request asks to clear it."""
     if config.api_key.strip():
         return config.model_copy(update={"api_key": config.api_key.strip()})
-    if config.clear_api_key:
+    saved = load_llm_config(conn)
+    # A key only goes to the provider that it was entered for.
+    if config.clear_api_key or config.provider != saved.provider:
         return config.model_copy(update={"api_key": ""})
-    return config.model_copy(update={"api_key": load_llm_config(conn).api_key})
+    return config.model_copy(update={"api_key": saved.api_key})
 
 
 @router.post("/llm/test")

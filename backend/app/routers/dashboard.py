@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from collections import Counter
 from datetime import date
 from typing import Any
@@ -110,6 +109,7 @@ def get_dashboard(deadline_days: int = Query(default=21, ge=1, le=90)) -> dict[s
                 })
 
         deadlines.sort(key=lambda x: (x["days_left"], x["priority"]))
+        del deadlines[50:]  # The page shows the first few, and a wide search can save thousands.
 
         recent_finds = [
             dict(r)
@@ -149,14 +149,8 @@ def get_dashboard(deadline_days: int = Query(default=21, ge=1, le=90)) -> dict[s
             or conn.execute("SELECT 1 FROM jobs WHERE source = 'Excel import' LIMIT 1").fetchone()
         )
 
-        last_scan_row = conn.execute("SELECT * FROM scan_runs ORDER BY id DESC LIMIT 1").fetchone()
-        last_scan = None
-        if last_scan_row:
-            d = dict(last_scan_row)
-            d["summary"] = json.loads(d.pop("summary_json", "{}") or "{}")
-            d["include_jobs"] = bool(d["include_jobs"])
-            d["include_phd"] = bool(d["include_phd"])
-            last_scan = d
+        # Open pages ask for the overview every 30 seconds, so it leaves out the long report of the scan.
+        last_scan = conn.execute("SELECT id, started_at FROM scan_runs ORDER BY id DESC LIMIT 1").fetchone()
 
     return {
         "kpis": {
@@ -183,7 +177,7 @@ def get_dashboard(deadline_days: int = Query(default=21, ge=1, le=90)) -> dict[s
         "watchlist_highlights": watchlist_highlights,
         "watchlist_updated": watchlist_updated,
         "has_imported": has_imported,
-        "last_scan": last_scan,
+        "last_scan": last_scan and dict(last_scan),
         "scan_status": scan_manager.get_status(),
         "schedule_enabled": settings.schedule_config.enabled,
         "llm_enabled": settings.llm_config.enabled,
