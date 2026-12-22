@@ -4,6 +4,7 @@ import pytest
 
 from app.database import db_session, load_setting, save_setting
 from app.services import program_scan, programs
+from app.services.board_http import IncompleteResults
 from app.services.programs import Program, Window, application_window
 from tests.test_api import _make_client
 
@@ -132,6 +133,27 @@ def test_manual_program_requires_matching_live_posting(tmp_path, monkeypatch):
     client.post("/api/watchlist/scan")
     row, = client.get("/api/watchlist").json()
     assert row["status"] == "Watching" and not row["posting_link"]
+
+
+def test_half_a_list_can_open_a_program_but_not_close_it(tmp_path, monkeypatch):
+    client = _make_client(tmp_path, monkeypatch)
+    client.post("/api/watchlist", json={"company": "Atlassian", "program": "2028 Graduate Software Engineer",
+                                        "location": "Sydney", "link": "https://example.org/jobs"})
+    monkeypatch.setattr(programs, "PAGES", ())
+    monkeypatch.setattr(programs, "streams", lambda _: [])
+    monkeypatch.setattr(programs, "page", lambda url: "")
+    ad = {"title": "Graduate Software Engineer 2028", "location": "Sydney, Australia", "url": "https://example.org/123"}
+    jobs = [ad | {"title": None}, ad]
+
+    def half(_):
+        raise IncompleteResults(jobs) from ValueError("The site stopped")
+
+    monkeypatch.setitem(program_scan.FETCHERS, "atlassian", half)
+    result = client.post("/api/watchlist/scan").json()
+    assert result["opened"] == 1 and result["failures"] == ["Atlassian"]
+    jobs.clear()
+    client.post("/api/watchlist/scan")
+    assert client.get("/api/watchlist").json()[0]["status"] == "Opened"
 
 
 def test_unknown_links_are_manual_and_never_requested(tmp_path, monkeypatch):

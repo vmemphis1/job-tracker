@@ -197,8 +197,29 @@ def test_a_board_is_only_learned_when_it_lists_the_ad(database, monkeypatch):
     assert len(reads) == 3
     with db.db_session() as conn:
         conn.execute("DELETE FROM job_details")
-    (board, jobs), = read(listed("0141234"))
-    assert board["token"] == "usyd.wd105/USYD_Careers" and len(jobs) == 1
+    (board, jobs, complete), = read(listed("0141234"))
+    assert board["token"] == "usyd.wd105/USYD_Careers" and len(jobs) == 1 and complete
+
+
+@pytest.mark.parametrize("reason, asked_again", [
+    (boards.SiteBusy("Come back later"), True), (ValueError("Workday did not list every job"), False)])
+def test_a_board_can_be_learned_from_half_a_list(database, monkeypatch, reason, asked_again):
+    def learn(*numbers, half):
+        def fetch(_):
+            if half:
+                raise IncompleteResults(listed(*numbers)) from reason
+            return listed(*numbers)
+        monkeypatch.setitem(scanner.FETCHERS, "workday", fetch)
+        cache = DetailCache()
+        found = scanner.verified_boards([{"company": "University", "link": AD, "location": "Sydney"}], set(), cache=cache)
+        cache.save()
+        return found
+
+    (_, jobs, complete), = learn("0141234", half=True)
+    assert len(jobs) == 1 and not complete
+    # Without the job in it, the site is only asked again soon if that could help.
+    assert not learn("0999999", half=True)
+    assert bool(learn("0141234", half=False)) == asked_again
 
 
 def test_only_a_few_workday_employers_are_added_at_a_time(monkeypatch):
@@ -208,7 +229,7 @@ def test_only_a_few_workday_employers_are_added_at_a_time(monkeypatch):
     ads += [{"company": f"Team {n}", "link": f"https://jobs.lever.co/team{n}/123"} for n in range(20)]
     found = scanner.verified_boards(ads, set())
     assert len(found) == 15
-    assert sum(board["ats"] == "workday" for board, _ in found) == scanner.NEW_WORKDAY_BOARDS
+    assert sum(board["ats"] == "workday" for board, *_ in found) == scanner.NEW_WORKDAY_BOARDS
 
 
 def test_an_ad_that_a_new_board_does_not_list_is_closed(monkeypatch):
@@ -217,6 +238,18 @@ def test_an_ad_that_a_new_board_does_not_list_is_closed(monkeypatch):
     result = scanner.scan_job_boards([source([posting(url=link + "123"), posting("2", url=link + "2", title="Nurse")])], set(), registered=set())
     assert [job["source"] for job in result["flagged"]] == ["Lever"]
     assert result["counts"]["closed"] == result["counts"]["duplicates"] == 1
+
+
+def test_half_the_list_of_a_new_board_closes_nothing(monkeypatch):
+    def half(_):
+        raise IncompleteResults([posting(desc="Care for patients")]) from ValueError("The site stopped")
+
+    monkeypatch.setitem(scanner.FETCHERS, "lever", half)
+    monkeypatch.setattr(scanner, "fetch_description", lambda *_: "Care for patients")
+    link = "https://jobs.lever.co/team/"
+    result = scanner.scan_job_boards([source([posting(url=link + "123"), posting("2", url=link + "2", title="Nurse")])], set(), registered=set())
+    assert sorted(job["source"] for job in result["flagged"]) == ["Lever", "workopia"] and not result["counts"]["closed"]
+    assert len(result["discovered"]) == 1 and not result["live_boards"]
 
 
 # ------------------------------------------------------------------ Results that arrive in part
@@ -238,11 +271,11 @@ def test_a_failure_keeps_the_jobs_found_before_it(monkeypatch):
     def search(query):
         if query == 2:
             raise httpx.ReadTimeout("No answer")
-        return [{**posting(str(query)), "desc": "Care for patients"}], [query + 1]
+        return [{**posting(str(query)), "desc": "Care for patients"}, posting("strange", location=None)], [query + 1]
 
     with pytest.raises(IncompleteResults) as failure:
         search_in_rounds(search, [1], 10)
-    assert [job["id"] for job in failure.value.jobs] == ["1"]
+    assert [job["id"] for job in failure.value.jobs] == ["1", "strange"]
     with pytest.raises(httpx.ReadTimeout):
         search_in_rounds(search, [2], 10)
 
@@ -283,6 +316,43 @@ def test_every_ad_on_smart_jobs_is_read(monkeypatch, total):
     jobs = smart_jobs(roles=["Teacher"])["fetch"]()
     assert {job["id"] for job in jobs} == {f"QLD-{number}" for number in range(total)}
     assert len(asked) == max(1, -(-total // 20))
+
+
+@pytest.mark.parametrize("change, found, problem", [
+    (lambda ads: ads.insert(0, 99), 45, None),
+    (lambda ads: ads.pop(3), 44, "Workday did not list every job"),
+    (lambda ads: ads.__setitem__(30, {"bulletFields": ["R1"]}), 44, "Workday did not list every job"),
+    (lambda ads: ads.__setitem__(30, {"externalPath": "/job/Sydney/Nurse_30"}), 44, "Workday did not list every job"),
+    (lambda ads: ads.clear(), 20, "Workday did not list every job"),
+    (lambda ads: ads.__setitem__(slice(None), "?"), 20, "Workday rate limit (HTTP 429). Board check deferred until a later scan."),
+], ids=["an ad is added", "an ad is removed", "an ad has no link", "an ad has no title", "the list ends", "the site refuses"])
+def test_a_workday_list_that_changes_while_it_is_read(monkeypatch, change, found, problem):
+    ads, asked = list(range(45)), []
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200)
+        if ads == ["?"]:
+            return httpx.Response(429, headers={"Retry-After": "120"})
+        start = json.loads(request.content)["offset"]
+        asked.append(start)
+        assert len(asked) < 6, "The same list is read forever"
+        rows = [ad if isinstance(ad, dict) else {
+            "title": "Nurse", "locationsText": "Sydney", "externalPath": f"/job/Sydney/Nurse_{ad}"} for ad in ads[start:start + 20]]
+        answer = httpx.Response(200, json={"total": 0 if start else len(ads), "jobPostings": rows})
+        if not start:
+            change(ads)
+        return answer
+
+    monkeypatch.setattr(boards, "board_client", lambda: httpx.Client(transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(boards, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    monkeypatch.setattr(boards, "_workday_requests", {})
+    monkeypatch.setattr(scanner, "workday_detail", lambda *_: {"desc": "Care for patients"})
+    result = scanner.scan_job_boards([{"id": 1, "name": "Commonwealth Bank", "ats": "workday", "token": "cba"}], set())
+    assert len(result["flagged"]) == found
+    assert [error["error"] for error in result["errors"]] == ([f"Only some of the results could be read. {problem}"] if problem else [])
+    # An ad that is missing from half a list may still be open.
+    assert bool(result["live_boards"]) == (not problem)
 
 
 def test_smart_jobs_keeps_the_ads_that_were_read_before_a_failure(monkeypatch):

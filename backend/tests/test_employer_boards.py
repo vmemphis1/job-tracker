@@ -35,6 +35,17 @@ def test_amazon_paginates_and_reads_every_location(monkeypatch):
     assert result["errors"] and not result["live_boards"]
 
 
+@pytest.mark.parametrize("places, location", [
+    ({"normalized_location": "Sydney, New South Wales, AUS"}, "Sydney, New South Wales, AUS"),
+    ({"locations": [], "normalized_location": None}, "Australia"), ({}, "Australia"),
+])
+def test_an_amazon_job_without_a_list_of_cities_is_kept(monkeypatch, places, location):
+    row = {"id_icims": "1", "job_path": "/en/jobs/1", "title": "Accountant", **places}
+    monkeypatch.setattr(boards, "fetch_board", lambda _: {"hits": 1, "jobs": [row]})
+    job, = boards.fetch_amazon({"token": "AUS"})
+    assert job["location"] == location
+
+
 def test_virgin_pagination_and_missing_page(monkeypatch):
     card = """<article aria-labelledby="link_job_title_1">
     <a id="link_job_title_1" href="https://careers.virginaustralia.com/jobs/slug">Graduate Integration Engineer</a>

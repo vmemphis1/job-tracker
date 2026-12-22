@@ -510,20 +510,27 @@ SLOW_LISTS = timedelta(hours=2)
 NEW_WORKDAY_BOARDS = 5
 
 
+def readable(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Leave out the ads without the text that every scan compares. One strange entry must not stop the scan."""
+    return [job for job in jobs if job.get("title")
+            and all(isinstance(job.get(part), str) for part in ("title", "location", "url"))
+            and all(isinstance(job.get(part) or "", str) for part in ("company", "closes"))]
+
+
 def read_listing(
     board: dict[str, Any], cache: DetailCache | None = None, wanted: Callable[[dict], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Every job on a board or in a directory. With a test for the jobs that are wanted, their ads can be left out."""
     if board["ats"] == "greenhouse" and wanted:
         # With all its ads, a board is 12 times larger. Asking for single ads instead only pays off for a few of many.
-        jobs = FETCHERS["greenhouse"](board | {"without_ads": True})
+        jobs = readable(FETCHERS["greenhouse"](board | {"without_ads": True}))
         if sum(map(wanted, jobs)) <= min(25, len(jobs) // 40):
             return jobs
     kept_as = board["token"] if board["ats"] == "workday" else board.get("kept_as")
     request = "listing", board["ats"], kept_as
     if cache and kept_as and (saved := cache.get(request, SLOW_LISTS)):
         return saved["jobs"]
-    jobs = board["fetch"]() if board["ats"] == "feed" else FETCHERS[board["ats"]](board)
+    jobs = readable(board["fetch"]() if board["ats"] == "feed" else FETCHERS[board["ats"]](board))
     if cache and kept_as:
         cache.add(request, {"jobs": jobs})
     return jobs
@@ -542,15 +549,30 @@ def board_site(company: dict[str, Any]) -> tuple[tuple[str, str], int]:
 
 def temporary(exc: Exception) -> bool:
     """Whether the same request could well succeed later."""
+    if isinstance(exc, IncompleteResults):
+        return temporary(exc.__cause__)
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code == 429 or exc.response.status_code >= 500
     return isinstance(exc, (httpx.TransportError, SiteBusy))
 
 
+def read_board(
+    board: dict[str, Any], cache: DetailCache | None = None, wanted: Callable[[dict], bool] | None = None,
+) -> tuple[list[dict[str, Any]], Exception | None]:
+    """The jobs on a board, and the reason if some or all of them could not be read."""
+    try:
+        return read_listing(board, cache, wanted), None
+    except Exception as exc:  # noqa: BLE001
+        return readable(exc.jobs) if isinstance(exc, IncompleteResults) else [], exc
+
+
 def verified_boards(
     postings, registered, limit=15, cache: DetailCache | None = None, wanted: Callable[[dict], bool] | None = None,
-) -> list[tuple[dict, list[dict]]]:
-    """Find the employers' own boards behind directory ads. Learn one only if it really lists the job that led to it."""
+) -> list[tuple[dict, list[dict], bool]]:
+    """Find the employers' own boards behind directory ads. Learn one only if it really lists the job that led to it.
+
+    Each comes with its jobs and whether those are all of them.
+    """
     registered = {(ats, token.casefold()) for ats, token in registered}
     candidates: dict[tuple, dict[str, Any]] = {}
     for job in postings:
@@ -575,17 +597,12 @@ def verified_boards(
             chosen.append(found)
             room[ats] = room.get(ats, limit) - 1
 
-    def verify(found: dict[str, Any]) -> tuple[dict, list[dict]] | None:
+    def verify(found: dict[str, Any]) -> tuple[dict, list[dict], bool] | None:
         board = found["board"]
-        try:
-            jobs = read_listing(board, cache, wanted)
-        except Exception as exc:  # noqa: BLE001
-            if temporary(exc):
-                return None
-            jobs = []
+        jobs, problem = read_board(board, cache, wanted)
         if any((requisition(job["id"]) if board["ats"] == "workday" else str(job["id"])) in found["jobs"] for job in jobs):
-            return board, jobs
-        if cache:
+            return board, jobs, not problem
+        if cache and not (problem and temporary(problem)):
             cache.add(check_key(board), {"unlisted": True})
         return None
 
@@ -724,6 +741,8 @@ def fetch_saved_ad(key: str, link: str, title: str, location: str) -> dict[str, 
 
 
 def board_error(company: dict[str, Any], exc: Exception) -> str:
+    if isinstance(exc, IncompleteResults):
+        return f"{exc}. {board_error(company, exc.__cause__)}"
     if isinstance(exc, httpx.HTTPStatusError):
         if exc.response.status_code == 429 and company["ats"] == "workday":
             return "Workday rate limit (HTTP 429). Board check deferred until a later scan."
@@ -786,17 +805,11 @@ def scan_job_boards(
         if progress and all_read:
             progress("review", reviewed, len(reviews))
 
-    def read_board(company: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
+    def read(company: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
         if company["ats"] != "feed" and company["ats"] not in FETCHERS:
             return [], f"Unsupported ATS: {company['ats']}"
-        problem = None
-        try:
-            postings = read_listing(company, cache, wanted)
-        except IncompleteResults as exc:
-            postings, problem = exc.jobs, f"{exc}. {board_error(company, exc.__cause__)}"
-        except Exception as exc:  # noqa: BLE001
-            postings, problem = [], board_error(company, exc)
-        return [job for job in postings if job.get("title")], problem and problem[:240]
+        postings, problem = read_board(company, cache, wanted)
+        return postings, board_error(company, problem)[:240] if problem else None
 
     def evaluate(r: dict[str, Any]) -> tuple[str | dict, str | None]:
         error = None
@@ -906,13 +919,13 @@ def scan_job_boards(
         with review_lock:
             reviews.append((order, row, queue.submit(site, limit, review, row)))
 
-    def receive(rank: tuple, company: dict[str, Any], postings: list[dict[str, Any]], error: str | None) -> None:
-        """Take in a board's complete listing."""
+    def receive(rank: tuple, company: dict[str, Any], postings: list[dict[str, Any]], complete: bool) -> None:
+        """Take in the jobs on a board. Only a complete list can show that a job is gone."""
         feed = company["ats"] == "feed"
         board = (company["ats"], company["token"])
         prefix = f"{company['ats']}:{company['token']}:"
         counts["postings"] += len(postings)
-        if not error and (not feed or company["complete"]):
+        if complete:
             live_boards[prefix] = {prefix + str(job["id"]) for job in postings}
         if not feed:
             official.update((prefix + str(job["id"]), job) for job in postings)
@@ -932,7 +945,7 @@ def scan_job_boards(
         with SiteQueue(workers) as listings:
             # Sources with many pages and sites with many lists take the longest, so they start first.
             slow_first = sorted(range(len(boards)), key=lambda i: boards[i]["ats"] not in ("feed", "workday", "pageup"))
-            pending = {listings.submit(*board_site(boards[i]), read_board, boards[i]): i for i in slow_first}
+            pending = {listings.submit(*board_site(boards[i]), read, boards[i]): i for i in slow_first}
             directories = sum(company["ats"] == "feed" for company in boards)
             learning: cf.Future | None = None
             if progress:
@@ -943,7 +956,8 @@ def scan_job_boards(
                 postings, error = future.result()
                 board_reports[position] = company, len(postings) if postings or not error else None, error
                 # Results keep the order of the boards, with the employers' own ahead of the directories.
-                receive((2 if company["ats"] == "feed" else 0, position), company, postings, error)
+                complete = not error and (company["ats"] != "feed" or company["complete"])
+                receive((2 if company["ats"] == "feed" else 0, position), company, postings, complete)
                 directories -= company["ats"] == "feed"
                 if registered is not None and candidates and not directories and learning is None:
                     # Every directory has been read. Check the employers behind their ads while the other boards load.
@@ -954,10 +968,10 @@ def scan_job_boards(
                     progress("boards", done, len(boards))
             if learning and progress:
                 progress("learning", 0, 0)
-            for position, (board, postings) in enumerate(learning.result() if learning else ()):
+            for position, (board, postings, complete) in enumerate(learning.result() if learning else ()):
                 if preferences.get(employer_key(board["name"])) != "avoid":
                     discovered.append(board | {"id": f"{board['ats']}:{board['token']}", "count": len(postings)})
-                    receive((1, position), discovered[-1], postings, None)
+                    receive((1, position), discovered[-1], postings, complete)
         details.all_lists_read()
         with review_lock:
             all_read = True

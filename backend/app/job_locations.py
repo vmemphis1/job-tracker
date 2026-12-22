@@ -493,7 +493,7 @@ def segments(location: str) -> list[str]:
     location = re.sub(r"\bD\.C\.", "DC", location, flags=re.I)
     location = re.sub(r"\(\s*also\s+([^()]*)\)", r"; \1", location, flags=re.I)
     location = re.sub(r"\bhybrid[- ]remote\b|\bn/a\b|\s\+\s?\d+\b(?: more)?", " ", location, flags=re.I)
-    parts = (part.strip() for part in re.split(r"[;|/\n•]", location))
+    parts = (" ".join(part.split()) for part in re.split(r"[;|/\n•]", location))
     return [ANZ.sub(r"\1Australia and New Zealand", part) for part in parts if part]
 
 

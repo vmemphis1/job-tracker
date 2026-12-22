@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from app import database as db
+from app.job_locations import read_places
 from app.once import once
 from app.schemas import ScanFilters
 from app.services import board_http, scanner
@@ -267,6 +268,31 @@ def test_one_unusual_ad_does_not_stop_the_scan(monkeypatch):
     result = scanner.scan_job_boards([board()], set())
     assert [job["role"] for job in result["flagged"]] == ["Registered Nurse"]
     assert result["errors"] == [{"company": "Example", "error": "An ad could not be read (ZeroDivisionError)"}]
+
+
+@pytest.mark.parametrize("strange", [
+    {"title": None}, {"title": 5}, {"location": None}, {"location": ["Sydney"]}, {"url": None}, {"url": {}}, {"closes": 20301231}, {"company": 5},
+])
+@pytest.mark.parametrize("ats", ["ashby", "greenhouse", "feed"])
+def test_a_strange_entry_in_a_job_list_does_not_stop_the_scan(monkeypatch, ats, strange):
+    jobs = [{**posting("1", url="https://example.org/1"), **strange}, posting("2", url="https://example.org/2", title="Registered Nurse", desc="Care")]
+    monkeypatch.setattr(scanner, "fetch_page_description", lambda _: "Care for patients")
+    if ats != "feed":
+        monkeypatch.setitem(scanner.FETCHERS, ats, lambda _: jobs)
+    filters = ScanFilters(roles=["Registered nurse"], location="Brisbane, Australia")
+    result = scanner.scan_job_boards([source(jobs) if ats == "feed" else board(ats)], set(), filters=filters)
+    assert [job["role"] for job in result["flagged"]] == ["Registered Nurse"] and not result["errors"]
+
+
+def test_long_gaps_in_an_ad_do_not_hold_up_a_scan():
+    sydney = read_places("Sydney, NSW")  # The first place also loads the list of towns.
+    gap = " \t\u00a0" * 20_000
+    started = time.perf_counter()
+    assert read_places(f"Sydney{gap}, {gap}NSW") == sydney
+    assert scanner.years_required(board_http.ad_text({"desc": f"Shifts vary. One{gap}ward. At least 3{gap}years of experience."})) == 3
+    assert time.perf_counter() - started < 2
+    assert board_http.ad_text({"desc": "Care for patients.\n \n\n \nShifts  vary.\r\n   Apply now."}) == (
+        "Care for patients.\n\nShifts  vary.\nApply now.")
 
 
 def test_slow_directories_do_not_change_the_order_or_the_result(monkeypatch):

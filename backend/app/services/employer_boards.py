@@ -13,7 +13,7 @@ import httpx
 
 from app.job_locations import with_country
 from app.services.australian_boards import name_places
-from app.services.board_http import board_client, fetch_board, strip_html
+from app.services.board_http import IncompleteResults, board_client, fetch_board, strip_html
 from app.services.job_details import page_description
 
 
@@ -41,7 +41,7 @@ def fetch_amazon(company: dict[str, Any]) -> list[dict]:
             preferred = strip_html(row.get("preferred_qualifications"))
             jobs[job_id] = {
                 "id": job_id, "title": row["title"].strip(),
-                "location": "; ".join(dict.fromkeys(filter(None, locations))) or row["normalized_location"],
+                "location": "; ".join(dict.fromkeys(filter(None, locations))) or row.get("normalized_location") or "Australia",
                 "url": "https://www.amazon.jobs" + row["job_path"], "posted": posted,
                 "desc": strip_html(f"{row.get('description') or ''} {row.get('basic_qualifications') or ''}")
                         + (f" Preferred qualifications: {preferred}" if preferred else ""),
@@ -251,9 +251,20 @@ def _australian_filter(facets: list[dict]) -> dict[str, list[str]] | None:
 
 def fetch_workday(company: dict[str, Any]) -> list[dict]:
     """Read an employer's jobs in Australia."""
-    site = workday_site(company["token"])
-    requests = _requests_to(site)
     jobs: dict[str, dict] = {}
+    try:
+        _read_workday(company["token"], jobs)
+    except Exception as exc:
+        if jobs:
+            raise IncompleteResults(list(jobs.values())) from exc
+        raise
+    return list(jobs.values())
+
+
+def _read_workday(token: str, jobs: dict[str, dict]) -> None:
+    """Add an employer's jobs in Australia page by page, so that a failure keeps the ones before it."""
+    site = workday_site(token)
+    requests = _requests_to(site)
     with _server_lock(site), board_client() as client:
         client.headers["Accept"] = "application/json"
         requests.run(_workday_page, client, "GET", site.page)
@@ -264,7 +275,7 @@ def fetch_workday(company: dict[str, Any]) -> list[dict]:
             }).json()
 
         filters = {"locationCountry": [WORKDAY_AU]}
-        learned = company["token"] not in WORKDAY_SITES
+        learned = token not in WORKDAY_SITES
         data = None
         if learned:
             data = search({}, 0)
@@ -274,17 +285,17 @@ def fetch_workday(company: dict[str, Any]) -> list[dict]:
                 raise ValueError("Too many jobs in other countries to read this Workday site")
             else:
                 filters = {}  # Without a choice of country, an employer usually hires in only one.
-        total = None
+        total, received = None, 0
         while total is None or len(jobs) < total:
-            data = data or search(filters, len(jobs))
+            data = data or search(filters, received)
             if total is None:  # Subsequent pages may return zero for total.
                 total = int(data["total"])
-            if total > 0 and not data["jobPostings"]:
-                raise ValueError("Incomplete Workday results")
+            known = len(jobs)
             for row in data["jobPostings"]:
-                path = row["externalPath"]
-                if not path.startswith("/job/") or path in jobs:
-                    raise ValueError("Invalid or repeated Workday posting")
+                received += 1
+                path = row.get("externalPath") or ""
+                if not path.startswith("/job/") or not row.get("title"):
+                    continue
                 location = row.get("locationsText") or ""
                 if re.fullmatch(r"\d+ Locations?", location, re.I):
                     location = ""
@@ -292,8 +303,10 @@ def fetch_workday(company: dict[str, Any]) -> list[dict]:
                     "id": path, "url": site.page + path, "title": row["title"], "posted": None, "desc": None,
                     "location": name_places([location]) if learned else with_country(location.replace(" CBD Area", ""), "AU"),
                 }
+            # A list that changes between two pages can repeat an ad, but every page must add something.
+            if total > 0 and len(jobs) == known:
+                raise ValueError("Workday did not list every job")
             data = None
-    return list(jobs.values())
 
 
 def workday_detail(token: str, path: str) -> dict:

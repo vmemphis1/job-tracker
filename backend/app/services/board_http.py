@@ -197,6 +197,7 @@ def search_in_rounds(
 
 
 TAG = re.compile(r"<[^>]+>")
+GAP = re.compile(r"\s{3,}")
 
 
 def strip_html(s: str | None) -> str:
@@ -208,4 +209,7 @@ def ad_text(job: dict[str, Any]) -> str:
     if "markup" in job:
         # Greenhouse escapes its markup, so the text inside can still hold escaped characters after one pass.
         job["desc"] = strip_html(strip_html(job.pop("markup")))
+    elif job.get("desc"):
+        # Long gaps slow down the search for pay and experience.
+        job["desc"] = GAP.sub(lambda gap: "\n\n"[:gap[0].count("\n")] or " ", job["desc"])
     return job.get("desc") or ""
