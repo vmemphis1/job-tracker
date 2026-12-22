@@ -64,7 +64,7 @@ Use **Run Scan** on the **Scans** page to check employer boards. You can also se
 
 ![Scans and Automatic Schedule](docs/screenshots/scans.png)
 
-Set optional role, experience, location, and pay filters on **Scans**. **Run Scan** saves the filters and starts a scan. **Save Filters** updates the filters used by the sidebar and automatic schedule without starting a scan.
+Set optional role, experience, location, and pay filters on **Scans**. **Run Scan** saves the filters and starts a scan. **Save Filters** updates the filters used by the sidebar and automatic schedule without starting a scan. Opening the app does not start a scan.
 
 Scans read the full ad from the board or a supported employer page before checking experience, graduate streams and pay. A search without an experience level or a minimum pay does not depend on the full ad, so it only downloads up to 400 ads per scan where each one needs its own request, and stops a few seconds after it has read the last job list. The rest load when you open the job or during a later scan. Ads are kept for three days, so the next scan does not download them again. Run History shows how many jobs were checked without the full ad.
 

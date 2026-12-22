@@ -1,4 +1,4 @@
-"""Keep downloaded ads for a few days. Opening the app starts a scan, which would otherwise download them all again."""
+"""Keep downloaded ads for a few days, so that the next scan does not download them all again."""
 from __future__ import annotations
 
 import json
