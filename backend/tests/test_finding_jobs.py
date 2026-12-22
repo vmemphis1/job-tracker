@@ -8,7 +8,7 @@ import pytest
 from app import database as db
 from app.schemas import ScanFilters, ScanTriggerRequest
 from app.services import australian_boards, discovery, employer_boards as boards, scanner, scheduler
-from app.services.board_http import DisallowedHostError, IncompleteResults, _check_destination, search_in_rounds
+from app.services.board_http import DisallowedHostError, IncompleteResults, _check_destination, ad_text, search_in_rounds
 from app.services.detail_cache import DetailCache
 from app.services.scan_search import matches_location
 from tests.test_api import _make_client
@@ -386,3 +386,65 @@ def test_jobs_with_unclear_experience_are_counted_and_can_be_added_by_scanning_a
 
     assert scan() == (["Employer 0"], 2, 1)
     assert scan(include_unknown_experience=True) == (["Employer 2"], 1, 0)
+
+
+# ------------------------------------------------------------------ Complete listings
+@pytest.mark.parametrize("first, step, links", [
+    # A page only links to the pages near it.
+    (1, 1, {1: [1, 2, 3, 4], 4: [2, 3, 4, 5, 6], 6: [4, 5, 6]}),
+    (0, 25, {0: [25, 50], 50: [25, 75, 100], 100: [50, 75]}),
+    (1, 1, {1: []}),
+])
+def test_every_page_of_a_listing_is_read_once_and_in_order(monkeypatch, first, step, links):
+    def fetch(url, text):
+        number = int(url.rpartition("=")[2])
+        read.append(number)
+        return f"{number}:" + "".join(f'<a data-page="{other}">' for other in links.get(number, []))
+
+    read = []
+    monkeypatch.setattr(australian_boards, "fetch_board", fetch)
+    pages = australian_boards.listing_pages("https://example.org/?page={}", first, r'data-page="(\d+)"', lambda page: step)
+    numbers = [int(page.partition(":")[0]) for page in pages]
+    assert numbers == sorted(read) == list(range(first, max(links) + 1, step))
+
+
+def test_a_long_smartrecruiters_board_is_read_completely(monkeypatch):
+    def fetch(url, total=250):
+        offset = int(url.rpartition("=")[2])
+        return {"totalFound": total, "content": [
+            {"id": number, "name": f"Nurse {number}", "location": {"city": "Sydney", "country": "au"}}
+            for number in range(offset, min(offset + 100, 250))
+        ]}
+
+    monkeypatch.setattr(scanner, "fetch_board", fetch)
+    jobs = scanner.fetch_smartrecruiters({"token": "example"})
+    assert [job["title"] for job in jobs] == [f"Nurse {number}" for number in range(250)]
+    # An incomplete list would close jobs that are still open.
+    monkeypatch.setattr(scanner, "fetch_board", lambda url: fetch(url, total=280))
+    with pytest.raises(ValueError, match="Incomplete"):
+        scanner.fetch_smartrecruiters({"token": "example"})
+
+
+@pytest.mark.parametrize("answers, asked, found", [
+    ({"boards-api.greenhouse.io": 200}, 1, True),
+    ({"boards-api.greenhouse.io": 404, "boards-api.eu.greenhouse.io": 200}, 2, True),
+    ({"boards-api.greenhouse.io": 404, "boards-api.eu.greenhouse.io": 503}, 2, False),
+    ({"boards-api.greenhouse.io": 500, "boards-api.eu.greenhouse.io": 200}, 1, False),
+])
+def test_an_employer_can_be_on_the_european_server(monkeypatch, answers, asked, found):
+    def fetch(url):
+        request = httpx.Request("GET", url)
+        hosts.append(request.url.host)
+        httpx.Response(answers[request.url.host], request=request).raise_for_status()
+        return {"jobs": [{"id": 1, "title": "Nurse", "content": "&lt;p&gt;Care for patients &amp;amp; families&lt;/p&gt;"}]}
+
+    hosts = []
+    monkeypatch.setattr(scanner, "fetch_board", fetch)
+    if found:
+        job, = scanner.fetch_greenhouse({"token": "example"})
+        assert ad_text(job) == ad_text(job) == "Care for patients & families"
+    else:
+        with pytest.raises(httpx.HTTPStatusError) as failure:
+            scanner.fetch_greenhouse({"token": "example"})
+        assert failure.value.response.status_code == answers["boards-api.greenhouse.io"]
+    assert len(hosts) == asked

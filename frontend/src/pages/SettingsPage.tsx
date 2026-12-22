@@ -31,13 +31,13 @@ export function SettingsPage({ onSettingsUpdated }: Props) {
     api.getSettings().then((loaded) => {
       setSettings(loaded);
       setSavedLlm(loaded.llm_config);
-    });
+    }).catch(() => setError("Could not load the settings."));
   }, []);
 
   if (!settings) {
     return (
-      <div className="flex h-48 items-center justify-center text-slate-400">
-        <Loader2 className="h-6 w-6 animate-spin" />
+      <div className="flex h-48 items-center justify-center text-sm text-slate-400">
+        {error || <Loader2 className="h-6 w-6 animate-spin" />}
       </div>
     );
   }
